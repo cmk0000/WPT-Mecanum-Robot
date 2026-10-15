@@ -1,0 +1,18 @@
+# STM32CubeIDE build outputs
+**/Debug/
+**/Release/
+
+# Eclipse workspace
+**/.metadata/
+
+# Generated firmware binaries
+*.elf
+*.hex
+*.bin
+*.map
+*.list
+
+# Temporary files
+*.log
+*.tmp
+*~
