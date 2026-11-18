@@ -56,7 +56,18 @@
 
 - 저장소: `cmk0000/WPT-Mecanum-Robot`, Private, `main`, `origin`.
 - 로컬 루트: `D:\uos\etc\WItCH`; STM32 프로젝트: `WPT_Rx_Robot`.
-- 최초 커밋 `818a5f8` 및 GitHub Push 완료라고 사용자 지침에 명시됨. **현재 working tree, 최신 커밋, 원격 동기화는 검사하지 않았음.**
+- 기존 이력: 최초 커밋 `818a5f8` 및 GitHub Push 완료라고 사용자 지침에 명시됨.
+- 2026-11-18 사용자 확인: 문서 관리용 커밋 `643a415`를 `main` 브랜치에 Push 완료했으며, `AGENTS.md`, `docs/PROJECT_CONTEXT.md`, `docs/CURRENT_STATUS.md`가 GitHub에 등록됨.
+- **현재 Git working tree 상태는 확인하지 않았음.** 위 Push 완료는 사용자 제공 정보이며, 이번 문서 갱신에서 Git 명령을 실행하거나 현재 HEAD·원격 동기화 상태를 별도로 검사하지 않았음. 이번 로컬 문서 수정의 추가 커밋·Push 여부도 확인하지 않았음.
+
+### 2026-11-18 — 프로젝트 문서 관리 체계 구축 완료
+
+- 목표: GitHub의 프로젝트 문서를 기준으로 ChatGPT와 Codex Local에서 맥락을 공유하고 진행 상황을 기록하는 체계 구축.
+- 실제 수행: 사용자 확인에 따라 문서 관리용 커밋 `643a415`를 비공개 저장소 `cmk0000/WPT-Mecanum-Robot`의 `main`에 Push 완료. `AGENTS.md`, `docs/PROJECT_CONTEXT.md`, `docs/CURRENT_STATUS.md` 등록 및 ChatGPT 프로젝트 지침에 GitHub 맥락 공유·`CURRENT_STATUS.md` 갱신 규칙 추가 완료.
+- 검증 결과: 사용자 확인에 따라 ChatGPT의 GitHub 연결 계정은 `cmk0000`이며, ChatGPT Chat에서 위 세 문서를 실제로 읽는 데 성공함. Codex Local에서도 `AGENTS.md`와 프로젝트 맥락 문서를 읽을 수 있음을 앞서 확인함. 이번 갱신에서는 로컬 `docs/CURRENT_STATUS.md`를 직접 읽었으며, GitHub 연결·문서 읽기를 다시 시험하지는 않았음.
+- 확정된 변경: 프로젝트 맥락 문서의 공식 원본은 저장소의 `docs/PROJECT_CONTEXT.md`와 `docs/CURRENT_STATUS.md`이며, GitHub 맥락 공유 및 상태 문서 갱신 규칙을 마련함.
+- 미확인 사항: ChatGPT Work에서의 GitHub 문서 읽기는 별도로 검증하지 않았음. 현재 Git working tree 상태와 이번 로컬 수정의 추가 커밋·Push 여부는 미확인.
+- 다음 작업: ChatGPT Work에서 GitHub의 위 세 문서 읽기를 별도로 검증하고 결과를 기록. 이후 실제 프로젝트 상태가 변경된 작업 완료 시 `docs/CURRENT_STATUS.md` 갱신.
 
 ## 6. 다음 작업을 수행한 뒤 적을 기록 양식
 
