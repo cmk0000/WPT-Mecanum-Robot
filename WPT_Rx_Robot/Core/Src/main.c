@@ -65,7 +65,10 @@ static const WheelConfig lf_config = {
 
 static Wheel lf = { .config = &lf_config };
 
-static volatile int16_t lf_duty_cmd = 0;
+//static volatile int16_t lf_duty_cmd = 0;
+static volatile float lf_target_rpm_cmd = 0.0f;
+static volatile float lf_kp = 20.0f;
+static volatile float lf_ki = 5.0f;
 static volatile uint32_t lf_raw_count = 0;
 static volatile int32_t lf_delta_count = 0;
 
@@ -152,18 +155,28 @@ int main(void)
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
+  uint32_t last_control_ms = HAL_GetTick();
+
   while (1)
   {
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    Wheel_ReadEncoder(&lf);
+    uint32_t now_ms = HAL_GetTick();
 
-    lf_raw_count = lf.raw_count;
-    lf_delta_count = lf.delta_count;
+    if ((uint32_t)(now_ms - last_control_ms) >= 20U)
+    {
+      last_control_ms = now_ms;
 
-    Wheel_SetDuty(&lf, lf_duty_cmd);
-    HAL_Delay(20);
+      Wheel_ReadEncoder(&lf);
+
+      lf_raw_count = lf.raw_count;
+      lf_delta_count = lf.delta_count;
+
+      //Wheel_SetDuty(&lf, lf_duty_cmd);
+      lf.target_rpm = lf_target_rpm_cmd;
+      Wheel_ControlSpeed(&lf, lf_kp, lf_ki);
+    }
   }
   /* USER CODE END 3 */
 }
