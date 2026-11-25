@@ -33,7 +33,6 @@
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
 
-#define ENCODER_COUNTS_PER_REV 3840
 
 /* USER CODE END PD */
 

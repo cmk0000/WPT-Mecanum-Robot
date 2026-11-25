@@ -15,6 +15,8 @@ HAL_StatusTypeDef Wheel_Start(Wheel *wheel)
   }
 
   wheel->raw_count = __HAL_TIM_GET_COUNTER(cfg->encoder);
+  wheel->last_sample_ms = HAL_GetTick();
+  wheel->measured_rpm = 0.0f;
 
   if ((HAL_TIM_PWM_Start(cfg->pwm, cfg->channel_a) != HAL_OK) ||
       (HAL_TIM_PWM_Start(cfg->pwm, cfg->channel_b) != HAL_OK))
@@ -27,10 +29,18 @@ HAL_StatusTypeDef Wheel_Start(Wheel *wheel)
 
 void Wheel_ReadEncoder(Wheel *wheel)
 {
+  uint32_t now_ms = HAL_GetTick();
+  uint32_t elapsed_ms = now_ms - wheel->last_sample_ms;
+
+  /* 같은 ms 안에 다시 호출되면 다음 측정까지 기다린다. */
+  if (elapsed_ms == 0U)
+  {
+    return;
+  }
+
   TIM_HandleTypeDef *encoder = wheel->config->encoder;
   uint32_t now = __HAL_TIM_GET_COUNTER(encoder);
 
-  /* ARR + 1 is the counter range for both 16-bit and 32-bit timers. */
   int64_t range = (int64_t)__HAL_TIM_GET_AUTORELOAD(encoder) + 1;
   int64_t delta = (int64_t)now - (int64_t)wheel->raw_count;
 
@@ -45,6 +55,12 @@ void Wheel_ReadEncoder(Wheel *wheel)
 
   wheel->raw_count = now;
   wheel->delta_count = (int32_t)delta;
+
+  wheel->measured_rpm =
+      ((float)wheel->delta_count * 60000.0f) /
+      ((float)ENCODER_COUNTS_PER_REV * (float)elapsed_ms);
+
+  wheel->last_sample_ms = now_ms;
 }
 
 void Wheel_SetDuty(Wheel *wheel, int16_t duty_permille)
