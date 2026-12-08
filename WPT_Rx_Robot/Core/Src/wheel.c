@@ -8,6 +8,7 @@ HAL_StatusTypeDef Wheel_Start(Wheel *wheel)
   __HAL_TIM_SET_COMPARE(cfg->pwm, cfg->channel_b, 0U);
   wheel->output_direction = 0;
   wheel->delta_count = 0;
+  wheel->travel_count = 0;
 
   if (HAL_TIM_Encoder_Start(cfg->encoder, TIM_CHANNEL_ALL) != HAL_OK)
   {
@@ -62,7 +63,9 @@ void Wheel_ReadEncoder(Wheel *wheel)
   }
 
   wheel->raw_count = now;
-  wheel->delta_count = (int32_t)delta;
+  /* Keep raw counts unchanged; correct direction after wrap handling. */
+  wheel->delta_count = (int32_t)(delta * wheel->config->encoder_sign);
+  wheel->travel_count += wheel->delta_count;
 
   wheel->measured_rpm =
       ((float)wheel->delta_count * 60000.0f) /

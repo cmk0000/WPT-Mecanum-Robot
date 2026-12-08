@@ -22,6 +22,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include <math.h>
 #include "wheel.h"
 /* USER CODE END Includes */
 
@@ -32,6 +33,12 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+
+#define DRIVE_WHEEL_DIAMETER_MM 48.0f
+#define DRIVE_MM_PER_COUNT (3.14159265f * DRIVE_WHEEL_DIAMETER_MM / ENCODER_COUNTS_PER_REV)
+#define ALIGN_TEST_SETTLE_MS 500U
+#define ALIGN_TEST_MOVE_TIMEOUT_MS 15000U
+#define ALIGN_TEST_STOPPED_RPM 1.0f
 
 
 /* USER CODE END PD */
@@ -56,14 +63,51 @@ TIM_HandleTypeDef htim5;
 TIM_HandleTypeDef htim8;
 
 /* USER CODE BEGIN PV */
+/* Debugger: set the request to 1 after the radio has powered up. */
+static volatile uint8_t nrf_spi_read_request = 0U;
+static volatile uint8_t nrf_spi_hal_status = 0xFFU;
+static volatile uint8_t nrf_spi_status = 0xFFU;
+static volatile uint8_t nrf_setup_aw = 0xFFU;
+
 static const WheelConfig lf_config = {
   .pwm = &htim1,
   .channel_a = TIM_CHANNEL_1,
   .channel_b = TIM_CHANNEL_2,
   .encoder = &htim5,
+  .encoder_sign = 1,
 };
 
 static Wheel lf = { .config = &lf_config };
+
+static const WheelConfig lr_config = {
+  .pwm = &htim1,
+  .channel_a = TIM_CHANNEL_3,
+  .channel_b = TIM_CHANNEL_4,
+  .encoder = &htim3,
+  .encoder_sign = 1,
+};
+
+static Wheel lr = { .config = &lr_config };
+
+static const WheelConfig rf_config = {
+  .pwm = &htim8,
+  .channel_a = TIM_CHANNEL_1,
+  .channel_b = TIM_CHANNEL_2,
+  .encoder = &htim4,
+  .encoder_sign = -1,
+};
+
+static Wheel rf = { .config = &rf_config };
+
+static const WheelConfig rr_config = {
+  .pwm = &htim8,
+  .channel_a = TIM_CHANNEL_3,
+  .channel_b = TIM_CHANNEL_4,
+  .encoder = &htim2,
+  .encoder_sign = -1,
+};
+
+static Wheel rr = { .config = &rr_config };
 
 //static volatile int16_t lf_duty_cmd = 0;
 static volatile float lf_target_rpm_cmd = 0.0f;
@@ -71,6 +115,75 @@ static volatile float lf_kp = 20.0f;
 static volatile float lf_ki = 5.0f;
 static volatile uint32_t lf_raw_count = 0;
 static volatile int32_t lf_delta_count = 0;
+
+static volatile float lr_target_rpm_cmd = 0.0f;
+static volatile float lr_kp = 20.0f;
+static volatile float lr_ki = 5.0f;
+static volatile uint32_t lr_raw_count = 0;
+static volatile int32_t lr_delta_count = 0;
+
+static volatile float rf_target_rpm_cmd = 0.0f;
+static volatile float rf_kp = 20.0f;
+static volatile float rf_ki = 5.0f;
+static volatile uint32_t rf_raw_count = 0;
+static volatile int32_t rf_delta_count = 0;
+
+static volatile float rr_target_rpm_cmd = 0.0f;
+static volatile float rr_kp = 20.0f;
+static volatile float rr_ki = 5.0f;
+static volatile uint32_t rr_raw_count = 0;
+static volatile int32_t rr_delta_count = 0;
+
+typedef enum
+{
+  DRIVE_TEST_STRAIGHT = 0,
+  DRIVE_TEST_STRAFE = 1,
+  DRIVE_TEST_ROTATE = 2,
+  DRIVE_TEST_FORWARD = 3,
+  DRIVE_TEST_BACKWARD = 4,
+  DRIVE_TEST_LEFT = 5,
+  DRIVE_TEST_RIGHT = 6,
+  DRIVE_TEST_FORWARD_DISTANCE = 7,
+  DRIVE_TEST_BACKWARD_DISTANCE = 8,
+  DRIVE_TEST_LEFT_DISTANCE = 9,
+  DRIVE_TEST_RIGHT_DISTANCE = 10,
+} DriveTestMotion;
+
+/* Debugger: stage motion, RPM, and a distance for modes 7-10, then set apply to 1. */
+static volatile DriveTestMotion drive_test_motion = DRIVE_TEST_STRAIGHT;
+static volatile float drive_test_rpm = 0.0f;
+static volatile float drive_test_distance_mm = 100.0f;
+static volatile uint8_t drive_test_apply = 0U;
+/* Debugger: set to 1 while stopped to reset the wheel travel reference. */
+static volatile uint8_t drive_zero_travel = 0U;
+static volatile float drive_forward_mm = 0.0f;
+static volatile float drive_left_mm = 0.0f;
+static float drive_distance_start_mm = 0.0f;
+static float drive_distance_target_mm = 0.0f;
+static uint8_t drive_distance_is_lateral = 0U;
+static volatile uint8_t drive_distance_active = 0U;
+
+typedef enum
+{
+  ALIGN_TEST_IDLE = 0,
+  ALIGN_TEST_MOVING_OUT = 1,
+  ALIGN_TEST_SETTLING = 2,
+  ALIGN_TEST_WAIT_SAMPLE = 3,
+  ALIGN_TEST_RETURNING = 4,
+  ALIGN_TEST_ACCEPTED = 5,
+  ALIGN_TEST_RETURNED = 6,
+  ALIGN_TEST_ABORTED = 7,
+} AlignTestState;
+
+/* Set the baseline before start, then submit a new value in WAIT_SAMPLE. */
+static volatile float align_test_efficiency_pct = 0.0f;
+static volatile uint8_t align_test_start = 0U;
+static volatile uint8_t align_test_submit = 0U;
+static volatile AlignTestState align_test_state = ALIGN_TEST_IDLE;
+static float align_baseline_pct;
+static float align_move_rpm;
+static DriveTestMotion align_return_motion;
+static uint32_t align_phase_started_ms;
 
 /* USER CODE END PV */
 
@@ -91,6 +204,225 @@ static void MX_I2C1_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+
+static void NRF_TestReadSetupAw(void)
+{
+  uint8_t tx[2] = { 0x03U, 0xFFU };  /* R_REGISTER for SETUP_AW, then dummy byte. */
+  uint8_t rx[2];
+
+  HAL_GPIO_WritePin(NRF_CE_GPIO_Port, NRF_CE_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(NRF_CSN_GPIO_Port, NRF_CSN_Pin, GPIO_PIN_RESET);
+  HAL_StatusTypeDef status = HAL_SPI_TransmitReceive(&hspi2, tx, rx, sizeof(tx), 5U);
+  HAL_GPIO_WritePin(NRF_CSN_GPIO_Port, NRF_CSN_Pin, GPIO_PIN_SET);
+
+  nrf_spi_status = (status == HAL_OK) ? rx[0] : 0xFFU;
+  nrf_setup_aw = (status == HAL_OK) ? rx[1] : 0xFFU;
+  nrf_spi_hal_status = (uint8_t)status;
+}
+
+static void Drive_SetWheelTargets(float lf_rpm, float lr_rpm,
+                                  float rf_rpm, float rr_rpm)
+{
+  lf_target_rpm_cmd = lf_rpm;
+  lr_target_rpm_cmd = lr_rpm;
+  rf_target_rpm_cmd = rf_rpm;
+  rr_target_rpm_cmd = rr_rpm;
+}
+
+static void Drive_Stop(void)
+{
+  drive_distance_active = 0U;
+  Drive_SetWheelTargets(0.0f, 0.0f, 0.0f, 0.0f);
+}
+
+static void Drive_ApplyTestMotion(DriveTestMotion motion, float rpm, float distance_mm)
+{
+  /* Each new command replaces the previous move. */
+  drive_distance_active = 0U;
+
+  /* Zero, invalid values, and speeds outside the test range request a stop. */
+  if (!((rpm >= -10.0f) && (rpm <= 10.0f)) || (rpm == 0.0f))
+  {
+    Drive_Stop();
+    return;
+  }
+
+  /* Named directions take a speed magnitude; the first three modes take signed RPM. */
+  if ((motion >= DRIVE_TEST_FORWARD) && (rpm < 0.0f))
+  {
+    Drive_Stop();
+    return;
+  }
+
+  /* X roller layout. Target order: LF, LR, RF, RR. */
+  switch (motion)
+  {
+    case DRIVE_TEST_BACKWARD:
+      Drive_SetWheelTargets(-rpm, -rpm, -rpm, -rpm);
+      break;
+    case DRIVE_TEST_STRAIGHT:
+    case DRIVE_TEST_FORWARD:
+      Drive_SetWheelTargets(rpm, rpm, rpm, rpm);
+      break;
+    case DRIVE_TEST_STRAFE:
+    case DRIVE_TEST_LEFT:
+      Drive_SetWheelTargets(-rpm, rpm, rpm, -rpm);
+      break;
+    case DRIVE_TEST_RIGHT:
+      Drive_SetWheelTargets(rpm, -rpm, -rpm, rpm);
+      break;
+    case DRIVE_TEST_FORWARD_DISTANCE:
+    case DRIVE_TEST_BACKWARD_DISTANCE:
+    case DRIVE_TEST_LEFT_DISTANCE:
+    case DRIVE_TEST_RIGHT_DISTANCE:
+    {
+      if (!isfinite(distance_mm) || (distance_mm <= 0.0f))
+      {
+        Drive_Stop();
+        break;
+      }
+
+      float direction = ((motion == DRIVE_TEST_BACKWARD_DISTANCE) ||
+                         (motion == DRIVE_TEST_RIGHT_DISTANCE)) ? -1.0f : 1.0f;
+      float wheel_rpm = direction * rpm;
+      drive_distance_is_lateral = (motion == DRIVE_TEST_LEFT_DISTANCE) ||
+                                  (motion == DRIVE_TEST_RIGHT_DISTANCE);
+      drive_distance_start_mm = drive_distance_is_lateral ? drive_left_mm : drive_forward_mm;
+      drive_distance_target_mm = direction * distance_mm;
+      drive_distance_active = 1U;
+      if (drive_distance_is_lateral)
+      {
+        Drive_SetWheelTargets(-wheel_rpm, wheel_rpm, wheel_rpm, -wheel_rpm);
+      }
+      else
+      {
+        Drive_SetWheelTargets(wheel_rpm, wheel_rpm, wheel_rpm, wheel_rpm);
+      }
+      break;
+    }
+    case DRIVE_TEST_ROTATE:
+      Drive_SetWheelTargets(-rpm, -rpm, rpm, rpm);
+      break;
+    default:
+      Drive_Stop();
+      break;
+  }
+}
+
+static uint8_t Align_TestIsRunning(void)
+{
+  return (align_test_state >= ALIGN_TEST_MOVING_OUT) &&
+         (align_test_state <= ALIGN_TEST_RETURNING);
+}
+
+static uint8_t Align_WheelsStopped(void)
+{
+  return (fabsf(lf.measured_rpm) <= ALIGN_TEST_STOPPED_RPM) &&
+         (fabsf(lr.measured_rpm) <= ALIGN_TEST_STOPPED_RPM) &&
+         (fabsf(rf.measured_rpm) <= ALIGN_TEST_STOPPED_RPM) &&
+         (fabsf(rr.measured_rpm) <= ALIGN_TEST_STOPPED_RPM);
+}
+
+static void Align_UpdateTest(uint32_t now_ms)
+{
+  uint8_t start = align_test_start;
+  uint8_t submit = align_test_submit;
+  align_test_start = 0U;
+  align_test_submit = 0U;
+
+  if (start && !Align_TestIsRunning())
+  {
+    float baseline_pct = align_test_efficiency_pct;
+    if (!(baseline_pct >= 0.0f && baseline_pct <= 100.0f) ||
+        lf_target_rpm_cmd != 0.0f || lr_target_rpm_cmd != 0.0f ||
+        rf_target_rpm_cmd != 0.0f || rr_target_rpm_cmd != 0.0f ||
+        !Align_WheelsStopped())
+    {
+      align_test_state = ALIGN_TEST_ABORTED;
+      return;
+    }
+
+    DriveTestMotion motion = drive_test_motion;
+    switch (motion)
+    {
+      case DRIVE_TEST_FORWARD_DISTANCE:  align_return_motion = DRIVE_TEST_BACKWARD_DISTANCE; break;
+      case DRIVE_TEST_BACKWARD_DISTANCE: align_return_motion = DRIVE_TEST_FORWARD_DISTANCE;  break;
+      case DRIVE_TEST_LEFT_DISTANCE:     align_return_motion = DRIVE_TEST_RIGHT_DISTANCE;    break;
+      case DRIVE_TEST_RIGHT_DISTANCE:    align_return_motion = DRIVE_TEST_LEFT_DISTANCE;     break;
+      default:
+        align_test_state = ALIGN_TEST_ABORTED;
+        return;
+    }
+
+    align_baseline_pct = baseline_pct;
+    align_move_rpm = drive_test_rpm;
+    Drive_ApplyTestMotion(motion, align_move_rpm, drive_test_distance_mm);
+    align_phase_started_ms = now_ms;
+    align_test_state = drive_distance_active ? ALIGN_TEST_MOVING_OUT : ALIGN_TEST_ABORTED;
+    return;
+  }
+
+  switch (align_test_state)
+  {
+    case ALIGN_TEST_MOVING_OUT:
+    case ALIGN_TEST_RETURNING:
+      if (drive_distance_active == 0U)
+      {
+        if (align_test_state == ALIGN_TEST_MOVING_OUT)
+        {
+          align_phase_started_ms = now_ms;
+          align_test_state = ALIGN_TEST_SETTLING;
+        }
+        else if (Align_WheelsStopped())
+        {
+          align_test_state = ALIGN_TEST_RETURNED;
+        }
+      }
+      else if (now_ms - align_phase_started_ms >= ALIGN_TEST_MOVE_TIMEOUT_MS)
+      {
+        Drive_Stop();
+        align_test_state = ALIGN_TEST_ABORTED;
+      }
+      break;
+
+    case ALIGN_TEST_SETTLING:
+      if (!Align_WheelsStopped())
+      {
+        align_phase_started_ms = now_ms;
+      }
+      else if (now_ms - align_phase_started_ms >= ALIGN_TEST_SETTLE_MS)
+      {
+        align_test_state = ALIGN_TEST_WAIT_SAMPLE;
+      }
+      break;
+
+    case ALIGN_TEST_WAIT_SAMPLE:
+      if (submit)
+      {
+        float sample_pct = align_test_efficiency_pct;
+        if (!(sample_pct >= 0.0f && sample_pct <= 100.0f))
+        {
+          break;
+        }
+        if (sample_pct > align_baseline_pct)
+        {
+          align_test_state = ALIGN_TEST_ACCEPTED;
+          break;
+        }
+
+        float position_mm = drive_distance_is_lateral ? drive_left_mm : drive_forward_mm;
+        float traveled_mm = position_mm - drive_distance_start_mm;
+        float return_mm = (drive_distance_target_mm > 0.0f) ? traveled_mm : -traveled_mm;
+        Drive_ApplyTestMotion(align_return_motion, align_move_rpm, return_mm);
+        align_phase_started_ms = now_ms;
+        align_test_state = drive_distance_active ? ALIGN_TEST_RETURNING : ALIGN_TEST_ABORTED;
+      }
+      break;
+
+    default:
+      break;
+  }
+}
 
 /* USER CODE END 0 */
 
@@ -137,6 +469,21 @@ int main(void)
     Error_Handler();
   }
 
+  if (Wheel_Start(&lr) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  if (Wheel_Start(&rf) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  if (Wheel_Start(&rr) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
   /* USER CODE END 2 */
 
   /* Initialize led */
@@ -162,6 +509,12 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+    if (nrf_spi_read_request != 0U)
+    {
+      NRF_TestReadSetupAw();
+      nrf_spi_read_request = 0U;
+    }
+
     uint32_t now_ms = HAL_GetTick();
 
     if ((uint32_t)(now_ms - last_control_ms) >= 20U)
@@ -169,13 +522,85 @@ int main(void)
       last_control_ms = now_ms;
 
       Wheel_ReadEncoder(&lf);
-
       lf_raw_count = lf.raw_count;
       lf_delta_count = lf.delta_count;
 
-      //Wheel_SetDuty(&lf, lf_duty_cmd);
+      Wheel_ReadEncoder(&lr);
+      lr_raw_count = lr.raw_count;
+      lr_delta_count = lr.delta_count;
+
+      Wheel_ReadEncoder(&rf);
+      rf_raw_count = rf.raw_count;
+      rf_delta_count = rf.delta_count;
+
+      Wheel_ReadEncoder(&rr);
+      rr_raw_count = rr.raw_count;
+      rr_delta_count = rr.delta_count;
+
+      if (drive_zero_travel != 0U)
+      {
+        if (Align_TestIsRunning())
+        {
+          align_test_state = ALIGN_TEST_ABORTED;
+          Drive_Stop();
+        }
+        if (drive_distance_active != 0U)
+        {
+          Drive_Stop();
+        }
+
+        lf.travel_count = 0;
+        lr.travel_count = 0;
+        rf.travel_count = 0;
+        rr.travel_count = 0;
+        drive_zero_travel = 0U;
+      }
+
+      /* Travel estimates for the X roller layout, positive forward and left. */
+      float lf_rr_count = (float)lf.travel_count + (float)rr.travel_count;
+      float lr_rf_count = (float)lr.travel_count + (float)rf.travel_count;
+      drive_forward_mm = (lf_rr_count + lr_rf_count) * (0.25f * DRIVE_MM_PER_COUNT);
+      drive_left_mm = (lr_rf_count - lf_rr_count) * (0.25f * DRIVE_MM_PER_COUNT);
+
+      uint8_t manual_request = drive_test_apply;
+      if (manual_request != 0U)
+      {
+        DriveTestMotion motion = drive_test_motion;
+        float rpm = drive_test_rpm;
+        if (Align_TestIsRunning())
+        {
+          align_test_state = ALIGN_TEST_ABORTED;
+        }
+        align_test_start = 0U;
+        align_test_submit = 0U;
+        Drive_ApplyTestMotion(motion, rpm, drive_test_distance_mm);
+        drive_test_apply = 0U;
+      }
+
+      if (drive_distance_active != 0U)
+      {
+        float position_mm = drive_distance_is_lateral ? drive_left_mm : drive_forward_mm;
+        float traveled_mm = position_mm - drive_distance_start_mm;
+        if ((drive_distance_target_mm > 0.0f && traveled_mm >= drive_distance_target_mm) ||
+            (drive_distance_target_mm < 0.0f && traveled_mm <= drive_distance_target_mm))
+        {
+          Drive_Stop();
+        }
+      }
+
+      if (manual_request == 0U)
+      {
+        Align_UpdateTest(now_ms);
+      }
+
       lf.target_rpm = lf_target_rpm_cmd;
       Wheel_ControlSpeed(&lf, lf_kp, lf_ki);
+      lr.target_rpm = lr_target_rpm_cmd;
+      Wheel_ControlSpeed(&lr, lr_kp, lr_ki);
+      rf.target_rpm = rf_target_rpm_cmd;
+      Wheel_ControlSpeed(&rf, rf_kp, rf_ki);
+      rr.target_rpm = rr_target_rpm_cmd;
+      Wheel_ControlSpeed(&rr, rr_kp, rr_ki);
     }
   }
   /* USER CODE END 3 */
