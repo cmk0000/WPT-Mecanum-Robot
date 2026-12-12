@@ -23,6 +23,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include <math.h>
+#include "nrf24_rx_test.h"
 #include "wheel.h"
 /* USER CODE END Includes */
 
@@ -34,12 +35,20 @@
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
 
+#define BQ25798_I2C_ADDR_7BIT 0x6BU
+#define BQ25798_REG_PART_INFO 0x48U
 #define DRIVE_WHEEL_DIAMETER_MM 48.0f
 #define DRIVE_MM_PER_COUNT (3.14159265f * DRIVE_WHEEL_DIAMETER_MM / ENCODER_COUNTS_PER_REV)
+#define ALIGN_BUTTON_DEBOUNCE_MS 30U
 #define ALIGN_TEST_SETTLE_MS 500U
 #define ALIGN_TEST_MOVE_TIMEOUT_MS 15000U
 #define ALIGN_TEST_STOPPED_RPM 1.0f
-
+#define ALIGN_SIM_STEP_DELAY_MS 500U
+#define ALIGN_SIM_DISTANCE_MM 50.0f
+#define ALIGN_SIM_RPM 10.0f
+#define ALIGN_SIM_BASELINE_PCT 60.0f
+#define ALIGN_SIM_IMPROVED_PCT 65.0f
+#define ALIGN_SIM_DEGRADED_PCT 55.0f
 
 /* USER CODE END PD */
 
@@ -63,11 +72,10 @@ TIM_HandleTypeDef htim5;
 TIM_HandleTypeDef htim8;
 
 /* USER CODE BEGIN PV */
-/* Debugger: set the request to 1 after the radio has powered up. */
-static volatile uint8_t nrf_spi_read_request = 0U;
-static volatile uint8_t nrf_spi_hal_status = 0xFFU;
-static volatile uint8_t nrf_spi_status = 0xFFU;
-static volatile uint8_t nrf_setup_aw = 0xFFU;
+/* Debugger: set to 1 to read the charger part information once. */
+static volatile uint8_t bq_i2c_read_request = 0U;
+static volatile uint8_t bq_i2c_hal_status = 0xFFU;
+static volatile uint8_t bq_part_info = 0xFFU;
 
 static const WheelConfig lf_config = {
   .pwm = &htim1,
@@ -165,6 +173,32 @@ static volatile uint8_t drive_distance_active = 0U;
 
 typedef enum
 {
+  ALIGN_SESSION_IDLE = 0,
+  ALIGN_SESSION_PREPARING = 1,
+  ALIGN_SESSION_WAIT_BASELINE = 2,
+  ALIGN_SESSION_PROBE_MOVE = 3,
+  ALIGN_SESSION_DONE = 4,
+  ALIGN_SESSION_ABORTED = 5,
+} AlignSessionState;
+
+typedef enum
+{
+  ALIGN_SIM_OFF = 0,
+  ALIGN_SIM_IMPROVED = 1,
+  ALIGN_SIM_DEGRADED = 2,
+} AlignSimMode;
+
+static volatile AlignSessionState align_session_state = ALIGN_SESSION_IDLE;
+/* Debugger: select the simulated outcome, then press B1. */
+static volatile AlignSimMode align_sim_mode = ALIGN_SIM_OFF;
+static float align_sim_candidate_pct;
+static uint32_t align_session_phase_started_ms;
+static GPIO_PinState align_button_sample;
+static GPIO_PinState align_button_stable;
+static uint32_t align_button_changed_ms;
+
+typedef enum
+{
   ALIGN_TEST_IDLE = 0,
   ALIGN_TEST_MOVING_OUT = 1,
   ALIGN_TEST_SETTLING = 2,
@@ -175,7 +209,7 @@ typedef enum
   ALIGN_TEST_ABORTED = 7,
 } AlignTestState;
 
-/* Set the baseline before start, then submit a new value in WAIT_SAMPLE. */
+/* Standalone test: set the baseline before start; submit a new value in WAIT_SAMPLE. */
 static volatile float align_test_efficiency_pct = 0.0f;
 static volatile uint8_t align_test_start = 0U;
 static volatile uint8_t align_test_submit = 0U;
@@ -204,21 +238,6 @@ static void MX_I2C1_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-
-static void NRF_TestReadSetupAw(void)
-{
-  uint8_t tx[2] = { 0x03U, 0xFFU };  /* R_REGISTER for SETUP_AW, then dummy byte. */
-  uint8_t rx[2];
-
-  HAL_GPIO_WritePin(NRF_CE_GPIO_Port, NRF_CE_Pin, GPIO_PIN_RESET);
-  HAL_GPIO_WritePin(NRF_CSN_GPIO_Port, NRF_CSN_Pin, GPIO_PIN_RESET);
-  HAL_StatusTypeDef status = HAL_SPI_TransmitReceive(&hspi2, tx, rx, sizeof(tx), 5U);
-  HAL_GPIO_WritePin(NRF_CSN_GPIO_Port, NRF_CSN_Pin, GPIO_PIN_SET);
-
-  nrf_spi_status = (status == HAL_OK) ? rx[0] : 0xFFU;
-  nrf_setup_aw = (status == HAL_OK) ? rx[1] : 0xFFU;
-  nrf_spi_hal_status = (uint8_t)status;
-}
 
 static void Drive_SetWheelTargets(float lf_rpm, float lr_rpm,
                                   float rf_rpm, float rr_rpm)
@@ -309,6 +328,25 @@ static void Drive_ApplyTestMotion(DriveTestMotion motion, float rpm, float dista
   }
 }
 
+static uint8_t Align_ReadStartButton(uint32_t now_ms)
+{
+  GPIO_PinState sample = HAL_GPIO_ReadPin(B1_GPIO_Port, B1_Pin);
+  if (sample != align_button_sample)
+  {
+    align_button_sample = sample;
+    align_button_changed_ms = now_ms;
+  }
+
+  if (sample == align_button_stable ||
+      (uint32_t)(now_ms - align_button_changed_ms) < ALIGN_BUTTON_DEBOUNCE_MS)
+  {
+    return 0U;
+  }
+
+  align_button_stable = sample;
+  return sample == GPIO_PIN_SET;
+}
+
 static uint8_t Align_TestIsRunning(void)
 {
   return (align_test_state >= ALIGN_TEST_MOVING_OUT) &&
@@ -323,45 +361,38 @@ static uint8_t Align_WheelsStopped(void)
          (fabsf(rr.measured_rpm) <= ALIGN_TEST_STOPPED_RPM);
 }
 
-static void Align_UpdateTest(uint32_t now_ms)
+static void Align_StartProbe(uint32_t now_ms, DriveTestMotion motion,
+                             float rpm, float distance_mm, float baseline_pct)
 {
-  uint8_t start = align_test_start;
-  uint8_t submit = align_test_submit;
-  align_test_start = 0U;
-  align_test_submit = 0U;
-
-  if (start && !Align_TestIsRunning())
+  if (!(baseline_pct >= 0.0f && baseline_pct <= 100.0f) ||
+      lf_target_rpm_cmd != 0.0f || lr_target_rpm_cmd != 0.0f ||
+      rf_target_rpm_cmd != 0.0f || rr_target_rpm_cmd != 0.0f ||
+      !Align_WheelsStopped())
   {
-    float baseline_pct = align_test_efficiency_pct;
-    if (!(baseline_pct >= 0.0f && baseline_pct <= 100.0f) ||
-        lf_target_rpm_cmd != 0.0f || lr_target_rpm_cmd != 0.0f ||
-        rf_target_rpm_cmd != 0.0f || rr_target_rpm_cmd != 0.0f ||
-        !Align_WheelsStopped())
-    {
-      align_test_state = ALIGN_TEST_ABORTED;
-      return;
-    }
-
-    DriveTestMotion motion = drive_test_motion;
-    switch (motion)
-    {
-      case DRIVE_TEST_FORWARD_DISTANCE:  align_return_motion = DRIVE_TEST_BACKWARD_DISTANCE; break;
-      case DRIVE_TEST_BACKWARD_DISTANCE: align_return_motion = DRIVE_TEST_FORWARD_DISTANCE;  break;
-      case DRIVE_TEST_LEFT_DISTANCE:     align_return_motion = DRIVE_TEST_RIGHT_DISTANCE;    break;
-      case DRIVE_TEST_RIGHT_DISTANCE:    align_return_motion = DRIVE_TEST_LEFT_DISTANCE;     break;
-      default:
-        align_test_state = ALIGN_TEST_ABORTED;
-        return;
-    }
-
-    align_baseline_pct = baseline_pct;
-    align_move_rpm = drive_test_rpm;
-    Drive_ApplyTestMotion(motion, align_move_rpm, drive_test_distance_mm);
-    align_phase_started_ms = now_ms;
-    align_test_state = drive_distance_active ? ALIGN_TEST_MOVING_OUT : ALIGN_TEST_ABORTED;
+    align_test_state = ALIGN_TEST_ABORTED;
     return;
   }
 
+  switch (motion)
+  {
+    case DRIVE_TEST_FORWARD_DISTANCE:  align_return_motion = DRIVE_TEST_BACKWARD_DISTANCE; break;
+    case DRIVE_TEST_BACKWARD_DISTANCE: align_return_motion = DRIVE_TEST_FORWARD_DISTANCE;  break;
+    case DRIVE_TEST_LEFT_DISTANCE:     align_return_motion = DRIVE_TEST_RIGHT_DISTANCE;    break;
+    case DRIVE_TEST_RIGHT_DISTANCE:    align_return_motion = DRIVE_TEST_LEFT_DISTANCE;     break;
+    default:
+      align_test_state = ALIGN_TEST_ABORTED;
+      return;
+  }
+
+  align_baseline_pct = baseline_pct;
+  align_move_rpm = rpm;
+  Drive_ApplyTestMotion(motion, align_move_rpm, distance_mm);
+  align_phase_started_ms = now_ms;
+  align_test_state = drive_distance_active ? ALIGN_TEST_MOVING_OUT : ALIGN_TEST_ABORTED;
+}
+
+static void Align_UpdateProbe(uint32_t now_ms, uint8_t submit, float sample_pct)
+{
   switch (align_test_state)
   {
     case ALIGN_TEST_MOVING_OUT:
@@ -399,7 +430,6 @@ static void Align_UpdateTest(uint32_t now_ms)
     case ALIGN_TEST_WAIT_SAMPLE:
       if (submit)
       {
-        float sample_pct = align_test_efficiency_pct;
         if (!(sample_pct >= 0.0f && sample_pct <= 100.0f))
         {
           break;
@@ -420,6 +450,97 @@ static void Align_UpdateTest(uint32_t now_ms)
       break;
 
     default:
+      break;
+  }
+}
+
+static void Align_UpdateSession(uint32_t now_ms, uint8_t start_pressed)
+{
+  AlignSimMode sim_mode = align_sim_mode;
+  uint8_t sim_enabled = sim_mode == ALIGN_SIM_IMPROVED || sim_mode == ALIGN_SIM_DEGRADED;
+  uint8_t test_start = align_test_start;
+  uint8_t test_submit = align_test_submit;
+  align_test_start = 0U;
+  align_test_submit = 0U;
+
+  if (start_pressed && !Align_TestIsRunning() &&
+      (align_session_state == ALIGN_SESSION_IDLE ||
+       align_session_state == ALIGN_SESSION_DONE ||
+       align_session_state == ALIGN_SESSION_ABORTED))
+  {
+    Drive_Stop();
+    align_test_state = ALIGN_TEST_IDLE;
+    align_session_phase_started_ms = now_ms;
+    align_session_state = ALIGN_SESSION_PREPARING;
+    return;
+  }
+
+  switch (align_session_state)
+  {
+    case ALIGN_SESSION_IDLE:
+      if (test_start && !Align_TestIsRunning())
+      {
+        Align_StartProbe(now_ms, drive_test_motion, drive_test_rpm,
+                         drive_test_distance_mm, align_test_efficiency_pct);
+      }
+      else
+      {
+        Align_UpdateProbe(now_ms, test_submit, align_test_efficiency_pct);
+      }
+      break;
+
+    case ALIGN_SESSION_PREPARING:
+    case ALIGN_SESSION_WAIT_BASELINE:
+      Drive_Stop();
+      if (!sim_enabled)
+      {
+        align_session_phase_started_ms = now_ms;
+        break;
+      }
+      if (now_ms - align_session_phase_started_ms < ALIGN_SIM_STEP_DELAY_MS)
+      {
+        break;
+      }
+
+      if (align_session_state == ALIGN_SESSION_PREPARING)
+      {
+        align_session_phase_started_ms = now_ms;
+        align_session_state = ALIGN_SESSION_WAIT_BASELINE;
+      }
+      else
+      {
+        align_sim_candidate_pct = (sim_mode == ALIGN_SIM_IMPROVED)
+                                   ? ALIGN_SIM_IMPROVED_PCT : ALIGN_SIM_DEGRADED_PCT;
+        Align_StartProbe(now_ms, DRIVE_TEST_FORWARD_DISTANCE, ALIGN_SIM_RPM,
+                         ALIGN_SIM_DISTANCE_MM, ALIGN_SIM_BASELINE_PCT);
+        align_session_state = (align_test_state == ALIGN_TEST_MOVING_OUT)
+                                ? ALIGN_SESSION_PROBE_MOVE : ALIGN_SESSION_ABORTED;
+      }
+      break;
+
+    case ALIGN_SESSION_PROBE_MOVE:
+      if (sim_enabled)
+      {
+        Align_UpdateProbe(now_ms, 1U, align_sim_candidate_pct);
+      }
+      else
+      {
+        Drive_Stop();
+        align_test_state = ALIGN_TEST_ABORTED;
+      }
+      if (align_test_state == ALIGN_TEST_ACCEPTED || align_test_state == ALIGN_TEST_RETURNED)
+      {
+        align_session_state = ALIGN_SESSION_DONE;
+      }
+      else if (align_test_state == ALIGN_TEST_ABORTED)
+      {
+        align_session_state = ALIGN_SESSION_ABORTED;
+      }
+      break;
+
+    case ALIGN_SESSION_DONE:
+    case ALIGN_SESSION_ABORTED:
+      Drive_Stop();
       break;
   }
 }
@@ -464,6 +585,8 @@ int main(void)
   MX_SPI2_Init();
   MX_I2C1_Init();
   /* USER CODE BEGIN 2 */
+  Nrf24RxTest_Init(&hspi2);
+
   if (Wheel_Start(&lf) != HAL_OK)
   {
     Error_Handler();
@@ -503,16 +626,28 @@ int main(void)
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   uint32_t last_control_ms = HAL_GetTick();
+  /* A button held at startup must be released before it can start a session. */
+  align_button_sample = HAL_GPIO_ReadPin(B1_GPIO_Port, B1_Pin);
+  align_button_stable = align_button_sample;
+  align_button_changed_ms = last_control_ms;
 
   while (1)
   {
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    if (nrf_spi_read_request != 0U)
+    Nrf24RxTest_HandleRequest();
+
+    if (bq_i2c_read_request != 0U)
     {
-      NRF_TestReadSetupAw();
-      nrf_spi_read_request = 0U;
+      uint8_t part_info;
+      HAL_StatusTypeDef status = HAL_I2C_Mem_Read(
+          &hi2c1, BQ25798_I2C_ADDR_7BIT << 1, BQ25798_REG_PART_INFO,
+          I2C_MEMADD_SIZE_8BIT, &part_info, 1U, 5U);
+
+      bq_part_info = (status == HAL_OK) ? part_info : 0xFFU;
+      bq_i2c_hal_status = (uint8_t)status;
+      bq_i2c_read_request = 0U;
     }
 
     uint32_t now_ms = HAL_GetTick();
@@ -520,6 +655,7 @@ int main(void)
     if ((uint32_t)(now_ms - last_control_ms) >= 20U)
     {
       last_control_ms = now_ms;
+      uint8_t start_pressed = Align_ReadStartButton(now_ms);
 
       Wheel_ReadEncoder(&lf);
       lf_raw_count = lf.raw_count;
@@ -571,6 +707,7 @@ int main(void)
         {
           align_test_state = ALIGN_TEST_ABORTED;
         }
+        align_session_state = ALIGN_SESSION_IDLE;
         align_test_start = 0U;
         align_test_submit = 0U;
         Drive_ApplyTestMotion(motion, rpm, drive_test_distance_mm);
@@ -590,7 +727,7 @@ int main(void)
 
       if (manual_request == 0U)
       {
-        Align_UpdateTest(now_ms);
+        Align_UpdateSession(now_ms, start_pressed);
       }
 
       lf.target_rpm = lf_target_rpm_cmd;
@@ -601,6 +738,8 @@ int main(void)
       Wheel_ControlSpeed(&rf, rf_kp, rf_ki);
       rr.target_rpm = rr_target_rpm_cmd;
       Wheel_ControlSpeed(&rr, rr_kp, rr_ki);
+
+      Nrf24RxTest_Poll();
     }
   }
   /* USER CODE END 3 */
@@ -723,7 +862,7 @@ static void MX_SPI2_Init(void)
   hspi2.Init.CLKPolarity = SPI_POLARITY_LOW;
   hspi2.Init.CLKPhase = SPI_PHASE_1EDGE;
   hspi2.Init.NSS = SPI_NSS_SOFT;
-  hspi2.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_32;
+  hspi2.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_128;
   hspi2.Init.FirstBit = SPI_FIRSTBIT_MSB;
   hspi2.Init.TIMode = SPI_TIMODE_DISABLE;
   hspi2.Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;
@@ -1148,6 +1287,9 @@ static void MX_GPIO_Init(void)
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(NRF_CSN_GPIO_Port, NRF_CSN_Pin, GPIO_PIN_SET);
 
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(BQ_CE_N_GPIO_Port, BQ_CE_N_Pin, GPIO_PIN_SET);
+
   /*Configure GPIO pin : B1_Pin */
   GPIO_InitStruct.Pin = B1_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_IT_RISING;
@@ -1166,6 +1308,19 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : BQ_CE_N_Pin */
+  GPIO_InitStruct.Pin = BQ_CE_N_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_OD;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(BQ_CE_N_GPIO_Port, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : BQ_STAT_Pin */
+  GPIO_InitStruct.Pin = BQ_STAT_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  HAL_GPIO_Init(BQ_STAT_GPIO_Port, &GPIO_InitStruct);
 
   /* EXTI interrupt init*/
   HAL_NVIC_SetPriority(EXTI15_10_IRQn, 0, 0);

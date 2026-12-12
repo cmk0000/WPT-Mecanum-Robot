@@ -106,6 +106,10 @@ void Error_Handler(void);
 #define T_SWCLK_GPIO_Port GPIOA
 #define RR_ENCODER_A_Pin GPIO_PIN_15
 #define RR_ENCODER_A_GPIO_Port GPIOA
+#define BQ_CE_N_Pin GPIO_PIN_10
+#define BQ_CE_N_GPIO_Port GPIOC
+#define BQ_STAT_Pin GPIO_PIN_11
+#define BQ_STAT_GPIO_Port GPIOC
 #define RR_ENCODER_B_Pin GPIO_PIN_3
 #define RR_ENCODER_B_GPIO_Port GPIOB
 #define LR_ENCODER_A_Pin GPIO_PIN_4
