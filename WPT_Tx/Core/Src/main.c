@@ -22,6 +22,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "nrf24_link.h"
+#include "wpt_start_receiver.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -54,6 +55,8 @@ static volatile uint8_t nrf_probe_result = 0xFFU;
 static Nrf24Link nrf_link;
 static volatile uint8_t nrf_tx_init_result = 0xFFU;
 static volatile uint8_t nrf_tx_result = 0xFFU;
+/* Debugger: use the existing mock readings for the next START session. */
+static volatile uint8_t tx_use_mock_power = 1U;
 
 /* USER CODE END PV */
 
@@ -114,6 +117,12 @@ static const Nrf24Bus nrf_bus = {
   .now_ms = NRF_NowMs,
 };
 
+static bool Tx_ReadMockCurrent(uint32_t measurement_id, uint16_t *iin_ma)
+{
+  *iin_ma = (measurement_id == 1U) ? 500U : 520U;
+  return true;
+}
+
 static void NRF_TestSendPacket(void)
 {
   nrf_tx_result = 0xFFU;
@@ -143,7 +152,6 @@ static void NRF_TestReadSetupAw(void)
   uint8_t tx[2] = {0x03U, 0xFFU};
   uint8_t rx[2];
 
-  NRF_SetCe(NULL, false);
   HAL_StatusTypeDef status = NRF_SpiExchange(&hspi2, tx, rx, sizeof(tx));
 
   nrf_spi_hal_status = (uint8_t)status;
@@ -223,6 +231,11 @@ int main(void)
       else if (request == 2U)
       {
         nrf_probe_result = (uint8_t)Nrf24_Probe(&nrf_bus);
+        if (nrf_link.ready && nrf_link.role == NRF24_PRX)
+        {
+          nrf_link.ready = (nrf_probe_result == NRF24_OK);
+          NRF_SetCe(NULL, nrf_link.ready);
+        }
       }
       else
       {
@@ -235,6 +248,8 @@ int main(void)
     {
       nrf_tx_result = (uint8_t)Nrf24_PollTx(&nrf_link);
     }
+    WptTxReadCurrent read_current = tx_use_mock_power ? Tx_ReadMockCurrent : NULL;
+    WptStartReceiver_Poll(&nrf_link, &nrf_bus, read_current);
   }
   /* USER CODE END 3 */
 }

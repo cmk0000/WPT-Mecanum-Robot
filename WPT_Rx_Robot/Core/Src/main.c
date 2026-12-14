@@ -23,6 +23,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include <math.h>
+#include "bq25798.h"
 #include "nrf24_rx_test.h"
 #include "wheel.h"
 /* USER CODE END Includes */
@@ -35,8 +36,6 @@
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
 
-#define BQ25798_I2C_ADDR_7BIT 0x6BU
-#define BQ25798_REG_PART_INFO 0x48U
 #define DRIVE_WHEEL_DIAMETER_MM 48.0f
 #define DRIVE_MM_PER_COUNT (3.14159265f * DRIVE_WHEEL_DIAMETER_MM / ENCODER_COUNTS_PER_REV)
 #define ALIGN_BUTTON_DEBOUNCE_MS 30U
@@ -46,9 +45,14 @@
 #define ALIGN_SIM_STEP_DELAY_MS 500U
 #define ALIGN_SIM_DISTANCE_MM 50.0f
 #define ALIGN_SIM_RPM 10.0f
-#define ALIGN_SIM_BASELINE_PCT 60.0f
-#define ALIGN_SIM_IMPROVED_PCT 65.0f
-#define ALIGN_SIM_DEGRADED_PCT 55.0f
+#define ALIGN_SEARCH_MIN_STEP_MM 12.5f
+#define ALIGN_SEARCH_MAX_ROUNDS 8U
+#define ALIGN_SIM_TX_MV 12000U
+#define ALIGN_SIM_TX_MA 500U
+#define ALIGN_SIM_RX_MV 12000U
+#define ALIGN_SIM_BASELINE_MA 300
+#define ALIGN_SIM_IMPROVED_MA 325
+#define ALIGN_SIM_DEGRADED_MA 275
 
 /* USER CODE END PD */
 
@@ -72,11 +76,6 @@ TIM_HandleTypeDef htim5;
 TIM_HandleTypeDef htim8;
 
 /* USER CODE BEGIN PV */
-/* Debugger: set to 1 to read the charger part information once. */
-static volatile uint8_t bq_i2c_read_request = 0U;
-static volatile uint8_t bq_i2c_hal_status = 0xFFU;
-static volatile uint8_t bq_part_info = 0xFFU;
-
 static const WheelConfig lf_config = {
   .pwm = &htim1,
   .channel_a = TIM_CHANNEL_1,
@@ -179,6 +178,9 @@ typedef enum
   ALIGN_SESSION_PROBE_MOVE = 3,
   ALIGN_SESSION_DONE = 4,
   ALIGN_SESSION_ABORTED = 5,
+  ALIGN_SESSION_WAIT_CANDIDATE = 6,
+  ALIGN_SESSION_MOVE_TO_BEST = 7,
+  ALIGN_SESSION_TARGET_NOT_REACHED = 8,
 } AlignSessionState;
 
 typedef enum
@@ -186,11 +188,53 @@ typedef enum
   ALIGN_SIM_OFF = 0,
   ALIGN_SIM_IMPROVED = 1,
   ALIGN_SIM_DEGRADED = 2,
+  ALIGN_SIM_WIRELESS = 3,
+  ALIGN_SIM_WIRELESS_DEGRADED = 4,
+  ALIGN_SIM_WIRELESS_SCAN = 5,
+  ALIGN_MEASURE_BASELINE = 6,
+  ALIGN_SIM_SEARCH = 7,
 } AlignSimMode;
 
+static const struct
+{
+  DriveTestMotion motion;
+  int32_t rx_current_ma;
+} align_scan_probes[] = {
+  { DRIVE_TEST_FORWARD_DISTANCE, 290 },
+  { DRIVE_TEST_BACKWARD_DISTANCE, ALIGN_SIM_DEGRADED_MA },
+  { DRIVE_TEST_LEFT_DISTANCE, 340 },
+  { DRIVE_TEST_RIGHT_DISTANCE, ALIGN_SIM_IMPROVED_MA },
+};
+static volatile uint8_t align_scan_completed_count;
+/* STRAIGHT indicates that the baseline is still the best position. */
+static volatile DriveTestMotion align_scan_best_motion;
+static volatile float align_scan_best_pct;
+static float align_scan_best_distance_mm;
+
+/* Debugger settings for the next repeated search. Efficiencies are in percent. */
+static volatile float align_target_pct = 80.0f;
+static volatile float align_tolerance_pct = 2.0f;
+static volatile float align_sim_peak_pct = 80.0f;
+static volatile float align_search_step_mm;
+static volatile uint8_t align_search_round;
+static volatile uint8_t align_sim_charge_requested;
+static float align_search_stop_pct;
+static float align_search_peak_pct;
+static float align_search_origin_forward_mm;
+static float align_search_origin_left_mm;
+
 static volatile AlignSessionState align_session_state = ALIGN_SESSION_IDLE;
-/* Debugger: select the simulated outcome, then press B1. */
+static uint8_t align_wireless_session;
+static AlignSimMode align_session_mode;
+static volatile uint32_t align_baseline_tx_mw;
+static volatile int32_t align_baseline_rx_mw;
+static volatile uint8_t align_baseline_rx_status = 0xFFU;
+static Bq25798InputSample align_baseline_rx_sample;
+static bool align_baseline_rx_pending;
+static volatile uint32_t align_candidate_tx_mw;
+/* Debugger: select the test mode, then press B1. */
 static volatile AlignSimMode align_sim_mode = ALIGN_SIM_OFF;
+static int32_t align_sim_candidate_ma;
 static float align_sim_candidate_pct;
 static uint32_t align_session_phase_started_ms;
 static GPIO_PinState align_button_sample;
@@ -214,7 +258,7 @@ static volatile float align_test_efficiency_pct = 0.0f;
 static volatile uint8_t align_test_start = 0U;
 static volatile uint8_t align_test_submit = 0U;
 static volatile AlignTestState align_test_state = ALIGN_TEST_IDLE;
-static float align_baseline_pct;
+static volatile float align_baseline_pct;
 static float align_move_rpm;
 static DriveTestMotion align_return_motion;
 static uint32_t align_phase_started_ms;
@@ -361,6 +405,19 @@ static uint8_t Align_WheelsStopped(void)
          (fabsf(rr.measured_rpm) <= ALIGN_TEST_STOPPED_RPM);
 }
 
+static float Align_CalculateEfficiencyPct(uint32_t tx_mv, uint32_t tx_ma,
+                                          uint32_t rx_mv, int32_t rx_ma)
+{
+  const float tx_power_uw = (float)tx_mv * (float)tx_ma;
+  if (tx_power_uw == 0.0f || rx_ma < 0)
+  {
+    return NAN;
+  }
+
+  const float rx_power_uw = (float)rx_mv * (float)rx_ma;
+  return (rx_power_uw / tx_power_uw) * 100.0f;
+}
+
 static void Align_StartProbe(uint32_t now_ms, DriveTestMotion motion,
                              float rpm, float distance_mm, float baseline_pct)
 {
@@ -389,6 +446,20 @@ static void Align_StartProbe(uint32_t now_ms, DriveTestMotion motion,
   Drive_ApplyTestMotion(motion, align_move_rpm, distance_mm);
   align_phase_started_ms = now_ms;
   align_test_state = drive_distance_active ? ALIGN_TEST_MOVING_OUT : ALIGN_TEST_ABORTED;
+}
+
+static float Align_ProbeTravelMm(void)
+{
+  const float position_mm = drive_distance_is_lateral ? drive_left_mm : drive_forward_mm;
+  const float traveled_mm = position_mm - drive_distance_start_mm;
+  return (drive_distance_target_mm > 0.0f) ? traveled_mm : -traveled_mm;
+}
+
+static void Align_StartReturn(uint32_t now_ms, float distance_mm)
+{
+  Drive_ApplyTestMotion(align_return_motion, align_move_rpm, distance_mm);
+  align_phase_started_ms = now_ms;
+  align_test_state = drive_distance_active ? ALIGN_TEST_RETURNING : ALIGN_TEST_ABORTED;
 }
 
 static void Align_UpdateProbe(uint32_t now_ms, uint8_t submit, float sample_pct)
@@ -440,12 +511,7 @@ static void Align_UpdateProbe(uint32_t now_ms, uint8_t submit, float sample_pct)
           break;
         }
 
-        float position_mm = drive_distance_is_lateral ? drive_left_mm : drive_forward_mm;
-        float traveled_mm = position_mm - drive_distance_start_mm;
-        float return_mm = (drive_distance_target_mm > 0.0f) ? traveled_mm : -traveled_mm;
-        Drive_ApplyTestMotion(align_return_motion, align_move_rpm, return_mm);
-        align_phase_started_ms = now_ms;
-        align_test_state = drive_distance_active ? ALIGN_TEST_RETURNING : ALIGN_TEST_ABORTED;
+        Align_StartReturn(now_ms, Align_ProbeTravelMm());
       }
       break;
 
@@ -454,10 +520,206 @@ static void Align_UpdateProbe(uint32_t now_ms, uint8_t submit, float sample_pct)
   }
 }
 
+static void Align_StartSimProbe(uint32_t now_ms, DriveTestMotion motion, float baseline_pct)
+{
+  Align_StartProbe(now_ms, motion, ALIGN_SIM_RPM, ALIGN_SIM_DISTANCE_MM, baseline_pct);
+  align_session_state = (align_test_state == ALIGN_TEST_MOVING_OUT)
+                          ? ALIGN_SESSION_PROBE_MOVE : ALIGN_SESSION_ABORTED;
+}
+
+static void Align_RecordScanCandidate(uint32_t now_ms, float candidate_pct)
+{
+  const float travel_mm = Align_ProbeTravelMm();
+  Align_StartReturn(now_ms, travel_mm);
+  if (align_test_state == ALIGN_TEST_RETURNING)
+  {
+    if (candidate_pct > align_scan_best_pct)
+    {
+      align_scan_best_pct = candidate_pct;
+      align_scan_best_motion = align_scan_probes[align_scan_completed_count].motion;
+      align_scan_best_distance_mm = travel_mm;
+    }
+    align_scan_completed_count++;
+  }
+}
+
+static void Align_AdvanceScan(uint32_t now_ms, float distance_mm)
+{
+  if (align_scan_completed_count < sizeof(align_scan_probes) / sizeof(align_scan_probes[0]))
+  {
+    Align_StartProbe(now_ms, align_scan_probes[align_scan_completed_count].motion,
+                     ALIGN_SIM_RPM, distance_mm, align_baseline_pct);
+    align_session_state = (align_test_state == ALIGN_TEST_MOVING_OUT)
+                            ? ALIGN_SESSION_PROBE_MOVE : ALIGN_SESSION_ABORTED;
+  }
+  else if (align_scan_best_distance_mm > 0.0f)
+  {
+    Align_StartProbe(now_ms, align_scan_best_motion, ALIGN_SIM_RPM,
+                     align_scan_best_distance_mm, align_baseline_pct);
+    align_session_state = (align_test_state == ALIGN_TEST_MOVING_OUT)
+                            ? ALIGN_SESSION_MOVE_TO_BEST : ALIGN_SESSION_ABORTED;
+  }
+  else
+  {
+    align_session_state = ALIGN_SESSION_DONE;
+  }
+}
+
+static float Align_SimPositionEfficiency(void)
+{
+  /* The simulated coil center is 75 mm forward and 50 mm left of the start. */
+  const float forward_error_mm = drive_forward_mm - align_search_origin_forward_mm - 75.0f;
+  const float left_error_mm = drive_left_mm - align_search_origin_left_mm - 50.0f;
+  const float penalty_pct = 0.004f * (forward_error_mm * forward_error_mm +
+                                     left_error_mm * left_error_mm);
+  return fmaxf(0.0f, align_search_peak_pct - penalty_pct);
+}
+
+static void Align_AcceptSimPosition(float efficiency_pct)
+{
+  Drive_Stop();
+  align_baseline_pct = efficiency_pct;
+  align_scan_best_pct = efficiency_pct;
+  align_test_state = ALIGN_TEST_ACCEPTED;
+  align_session_state = ALIGN_SESSION_DONE;
+  align_sim_charge_requested = 1U;
+}
+
+static void Align_StartSearchRound(uint32_t now_ms)
+{
+  const float efficiency_pct = Align_SimPositionEfficiency();
+  align_baseline_pct = efficiency_pct;
+  if (efficiency_pct >= align_search_stop_pct)
+  {
+    Align_AcceptSimPosition(efficiency_pct);
+    return;
+  }
+  if (align_search_round >= ALIGN_SEARCH_MAX_ROUNDS || align_search_step_mm < ALIGN_SEARCH_MIN_STEP_MM)
+  {
+    align_test_state = ALIGN_TEST_IDLE;
+    align_session_state = ALIGN_SESSION_TARGET_NOT_REACHED;
+    return;
+  }
+
+  align_search_round++;
+  align_scan_completed_count = 0U;
+  align_scan_best_motion = DRIVE_TEST_STRAIGHT;
+  align_scan_best_pct = efficiency_pct;
+  align_scan_best_distance_mm = 0.0f;
+  Align_AdvanceScan(now_ms, align_search_step_mm);
+}
+
+static void Align_UpdateSearch(uint32_t now_ms, AlignSimMode sim_mode)
+{
+  if (sim_mode != ALIGN_SIM_SEARCH || align_test_state == ALIGN_TEST_ABORTED ||
+      (align_sim_charge_requested && !Align_WheelsStopped()))
+  {
+    Drive_Stop();
+    align_sim_charge_requested = 0U;
+    align_test_state = ALIGN_TEST_ABORTED;
+    align_session_state = ALIGN_SESSION_ABORTED;
+    return;
+  }
+
+  if (align_session_state == ALIGN_SESSION_PREPARING)
+  {
+    Drive_Stop();
+    if (!Align_WheelsStopped())
+    {
+      align_session_phase_started_ms = now_ms;
+    }
+    else if (now_ms - align_session_phase_started_ms >= ALIGN_TEST_SETTLE_MS)
+    {
+      Align_StartSearchRound(now_ms);
+    }
+    return;
+  }
+
+  if (align_session_state != ALIGN_SESSION_PROBE_MOVE &&
+      align_session_state != ALIGN_SESSION_MOVE_TO_BEST)
+  {
+    Drive_Stop();
+    return;
+  }
+
+  Align_UpdateProbe(now_ms, 0U, 0.0f);
+  if (align_test_state == ALIGN_TEST_WAIT_SAMPLE)
+  {
+    if (!Align_WheelsStopped())
+    {
+      align_phase_started_ms = now_ms;
+      align_test_state = ALIGN_TEST_SETTLING;
+    }
+    else if (align_session_state == ALIGN_SESSION_MOVE_TO_BEST)
+    {
+      Align_StartSearchRound(now_ms);
+    }
+    else
+    {
+      align_sim_candidate_pct = Align_SimPositionEfficiency();
+      if (align_sim_candidate_pct >= align_search_stop_pct)
+      {
+        Align_AcceptSimPosition(align_sim_candidate_pct);
+      }
+      else
+      {
+        Align_RecordScanCandidate(now_ms, align_sim_candidate_pct);
+      }
+    }
+  }
+  else if (align_test_state == ALIGN_TEST_RETURNED)
+  {
+    Align_AdvanceScan(now_ms, align_search_step_mm);
+    if (align_session_state == ALIGN_SESSION_DONE)
+    {
+      align_search_step_mm *= 0.5f;
+      align_session_phase_started_ms = now_ms;
+      align_session_state = ALIGN_SESSION_PREPARING;
+    }
+  }
+
+  if (align_test_state == ALIGN_TEST_ABORTED)
+  {
+    align_session_state = ALIGN_SESSION_ABORTED;
+  }
+}
+
+static void Align_PollBaselineRx(void)
+{
+  if (!align_baseline_rx_pending)
+  {
+    return;
+  }
+
+  Bq25798InputSample sample;
+  const HAL_StatusTypeDef status = Bq25798_TakeInputSample(&sample);
+  if (status == HAL_BUSY)
+  {
+    return;
+  }
+  align_baseline_rx_pending = false;
+
+  /* Release the ADC result even if the session was interrupted. */
+  const bool use_sample = align_session_state == ALIGN_SESSION_WAIT_BASELINE &&
+                          align_session_mode == ALIGN_MEASURE_BASELINE;
+  align_baseline_rx_status = use_sample ? (uint8_t)status : 0xFFU;
+  if (use_sample && status == HAL_OK)
+  {
+    align_baseline_rx_sample = sample;
+    align_baseline_rx_mw = (int32_t)sample.vbus_mv * sample.ibus_ma / 1000;
+  }
+}
+
 static void Align_UpdateSession(uint32_t now_ms, uint8_t start_pressed)
 {
+  Align_PollBaselineRx();
+
   AlignSimMode sim_mode = align_sim_mode;
   uint8_t sim_enabled = sim_mode == ALIGN_SIM_IMPROVED || sim_mode == ALIGN_SIM_DEGRADED;
+  const bool wireless_scan = align_session_mode == ALIGN_SIM_WIRELESS_SCAN;
+  const bool wireless_probe = wireless_scan || align_session_mode == ALIGN_SIM_WIRELESS ||
+                              align_session_mode == ALIGN_SIM_WIRELESS_DEGRADED;
+  const bool measure_baseline = align_session_mode == ALIGN_MEASURE_BASELINE;
   uint8_t test_start = align_test_start;
   uint8_t test_submit = align_test_submit;
   align_test_start = 0U;
@@ -466,12 +728,57 @@ static void Align_UpdateSession(uint32_t now_ms, uint8_t start_pressed)
   if (start_pressed && !Align_TestIsRunning() &&
       (align_session_state == ALIGN_SESSION_IDLE ||
        align_session_state == ALIGN_SESSION_DONE ||
-       align_session_state == ALIGN_SESSION_ABORTED))
+       align_session_state == ALIGN_SESSION_ABORTED ||
+       align_session_state == ALIGN_SESSION_TARGET_NOT_REACHED))
   {
     Drive_Stop();
     align_test_state = ALIGN_TEST_IDLE;
     align_session_phase_started_ms = now_ms;
     align_session_state = ALIGN_SESSION_PREPARING;
+    align_wireless_session = !sim_enabled && sim_mode != ALIGN_SIM_SEARCH;
+    align_session_mode = sim_mode;
+    align_sim_charge_requested = 0U;
+    align_baseline_tx_mw = 0U;
+    align_baseline_rx_mw = 0;
+    align_baseline_rx_status = 0xFFU;
+    if (sim_mode == ALIGN_MEASURE_BASELINE)
+    {
+      align_baseline_pct = NAN;
+    }
+    align_candidate_tx_mw = 0U;
+    align_sim_candidate_pct = 0.0f;
+    align_scan_completed_count = 0U;
+    align_scan_best_motion = DRIVE_TEST_STRAIGHT;
+    align_scan_best_pct = 0.0f;
+    align_scan_best_distance_mm = 0.0f;
+    if (sim_mode == ALIGN_SIM_SEARCH)
+    {
+      const float target_pct = align_target_pct;
+      const float tolerance_pct = align_tolerance_pct;
+      align_search_peak_pct = align_sim_peak_pct;
+      align_search_stop_pct = target_pct - tolerance_pct;
+      align_search_round = 0U;
+      align_search_step_mm = ALIGN_SIM_DISTANCE_MM;
+      align_search_origin_forward_mm = drive_forward_mm;
+      align_search_origin_left_mm = drive_left_mm;
+      align_baseline_pct = NAN;
+      if (!(target_pct > 0.0f && target_pct <= 100.0f &&
+            tolerance_pct >= 0.0f && tolerance_pct < target_pct &&
+            align_search_peak_pct > 0.0f && align_search_peak_pct <= 100.0f))
+      {
+        align_session_state = ALIGN_SESSION_ABORTED;
+      }
+    }
+    if (align_wireless_session)
+    {
+      Nrf24Rx_SendStart();
+    }
+    return;
+  }
+
+  if (align_session_mode == ALIGN_SIM_SEARCH && align_session_state != ALIGN_SESSION_IDLE)
+  {
+    Align_UpdateSearch(now_ms, sim_mode);
     return;
   }
 
@@ -492,6 +799,81 @@ static void Align_UpdateSession(uint32_t now_ms, uint8_t start_pressed)
     case ALIGN_SESSION_PREPARING:
     case ALIGN_SESSION_WAIT_BASELINE:
       Drive_Stop();
+      if (align_wireless_session)
+      {
+        const bool wait_until_stopped = wireless_probe || measure_baseline;
+        if (Nrf24Rx_StartFailed() ||
+            (wait_until_stopped && sim_mode != align_session_mode) ||
+            (measure_baseline && align_session_state == ALIGN_SESSION_WAIT_BASELINE &&
+             !Align_WheelsStopped()))
+        {
+          align_session_state = ALIGN_SESSION_ABORTED;
+          break;
+        }
+
+        if (align_session_state == ALIGN_SESSION_PREPARING)
+        {
+          if (wait_until_stopped && !Align_WheelsStopped())
+            align_session_phase_started_ms = now_ms;
+
+          if (Nrf24Rx_StartReady() &&
+              (!wait_until_stopped ||
+               now_ms - align_session_phase_started_ms >= ALIGN_TEST_SETTLE_MS))
+          {
+            if (measure_baseline)
+            {
+              const HAL_StatusTypeDef status = Bq25798_StartInputSample(&hi2c1);
+              if (status != HAL_OK)
+              {
+                align_baseline_rx_status = (uint8_t)status;
+                align_session_state = ALIGN_SESSION_ABORTED;
+                break;
+              }
+              align_baseline_rx_pending = true;
+              align_baseline_rx_status = HAL_BUSY;
+            }
+            Nrf24Rx_RequestSample();
+            align_session_state = ALIGN_SESSION_WAIT_BASELINE;
+          }
+        }
+        else
+        {
+          if (measure_baseline && align_baseline_rx_status != HAL_OK &&
+              !align_baseline_rx_pending)
+          {
+            align_session_state = ALIGN_SESSION_ABORTED;
+            break;
+          }
+          Nrf24PowerSample sample;
+          if (Nrf24Rx_GetSessionSample(&sample))
+          {
+            align_baseline_tx_mw = sample.pin_mw;
+            if (measure_baseline && align_baseline_rx_status == HAL_OK)
+            {
+              align_baseline_pct = Align_CalculateEfficiencyPct(
+                  sample.vin_mv, sample.iin_ma,
+                  align_baseline_rx_sample.vbus_mv, align_baseline_rx_sample.ibus_ma);
+              align_session_state = isfinite(align_baseline_pct)
+                                      ? ALIGN_SESSION_DONE : ALIGN_SESSION_ABORTED;
+            }
+            else if (wireless_probe)
+            {
+              const float baseline_pct = Align_CalculateEfficiencyPct(
+                  sample.vin_mv, sample.iin_ma, ALIGN_SIM_RX_MV, ALIGN_SIM_BASELINE_MA);
+              if (wireless_scan)
+              {
+                align_scan_best_pct = baseline_pct;
+                Align_StartSimProbe(now_ms, align_scan_probes[0].motion, baseline_pct);
+              }
+              else
+              {
+                Align_StartSimProbe(now_ms, DRIVE_TEST_FORWARD_DISTANCE, baseline_pct);
+              }
+            }
+          }
+        }
+        break;
+      }
       if (!sim_enabled)
       {
         align_session_phase_started_ms = now_ms;
@@ -509,27 +891,105 @@ static void Align_UpdateSession(uint32_t now_ms, uint8_t start_pressed)
       }
       else
       {
-        align_sim_candidate_pct = (sim_mode == ALIGN_SIM_IMPROVED)
-                                   ? ALIGN_SIM_IMPROVED_PCT : ALIGN_SIM_DEGRADED_PCT;
-        Align_StartProbe(now_ms, DRIVE_TEST_FORWARD_DISTANCE, ALIGN_SIM_RPM,
-                         ALIGN_SIM_DISTANCE_MM, ALIGN_SIM_BASELINE_PCT);
-        align_session_state = (align_test_state == ALIGN_TEST_MOVING_OUT)
-                                ? ALIGN_SESSION_PROBE_MOVE : ALIGN_SESSION_ABORTED;
+        align_sim_candidate_ma = (sim_mode == ALIGN_SIM_IMPROVED)
+                                   ? ALIGN_SIM_IMPROVED_MA : ALIGN_SIM_DEGRADED_MA;
+        const float baseline_pct = Align_CalculateEfficiencyPct(
+            ALIGN_SIM_TX_MV, ALIGN_SIM_TX_MA, ALIGN_SIM_RX_MV, ALIGN_SIM_BASELINE_MA);
+        Align_StartSimProbe(now_ms, DRIVE_TEST_FORWARD_DISTANCE, baseline_pct);
       }
       break;
 
     case ALIGN_SESSION_PROBE_MOVE:
-      if (sim_enabled)
+    case ALIGN_SESSION_WAIT_CANDIDATE:
+      if (wireless_probe && sim_mode == align_session_mode)
       {
-        Align_UpdateProbe(now_ms, 1U, align_sim_candidate_pct);
+        if (align_test_state != ALIGN_TEST_WAIT_SAMPLE)
+        {
+          Align_UpdateProbe(now_ms, 0U, 0.0f);
+        }
+        else if (!Align_WheelsStopped() || Nrf24Rx_StartFailed())
+        {
+          Drive_Stop();
+          align_test_state = ALIGN_TEST_ABORTED;
+        }
+        else if (align_session_state == ALIGN_SESSION_PROBE_MOVE)
+        {
+          Nrf24Rx_RequestSample();
+          align_session_state = ALIGN_SESSION_WAIT_CANDIDATE;
+        }
+        else
+        {
+          Nrf24PowerSample sample;
+          if (Nrf24Rx_GetSessionSample(&sample))
+          {
+            align_candidate_tx_mw = sample.pin_mw;
+            int32_t candidate_ma = (sim_mode == ALIGN_SIM_WIRELESS_DEGRADED)
+                                     ? ALIGN_SIM_DEGRADED_MA : ALIGN_SIM_IMPROVED_MA;
+            if (wireless_scan)
+            {
+              candidate_ma = align_scan_probes[align_scan_completed_count].rx_current_ma;
+            }
+            align_sim_candidate_pct = Align_CalculateEfficiencyPct(
+                sample.vin_mv, sample.iin_ma, ALIGN_SIM_RX_MV, candidate_ma);
+            if (!(align_sim_candidate_pct >= 0.0f && align_sim_candidate_pct <= 100.0f))
+            {
+              Drive_Stop();
+              align_test_state = ALIGN_TEST_ABORTED;
+            }
+            else
+            {
+              if (wireless_scan)
+              {
+                Align_RecordScanCandidate(now_ms, align_sim_candidate_pct);
+              }
+              else
+              {
+                Align_UpdateProbe(now_ms, 1U, align_sim_candidate_pct);
+              }
+              align_session_state = ALIGN_SESSION_PROBE_MOVE;
+            }
+          }
+        }
+      }
+      else if (!wireless_probe && sim_enabled)
+      {
+        uint8_t sample_ready = (align_test_state == ALIGN_TEST_WAIT_SAMPLE);
+        if (sample_ready)
+        {
+          align_sim_candidate_pct = Align_CalculateEfficiencyPct(
+              ALIGN_SIM_TX_MV, ALIGN_SIM_TX_MA, ALIGN_SIM_RX_MV, align_sim_candidate_ma);
+        }
+        Align_UpdateProbe(now_ms, sample_ready, align_sim_candidate_pct);
       }
       else
       {
         Drive_Stop();
         align_test_state = ALIGN_TEST_ABORTED;
       }
-      if (align_test_state == ALIGN_TEST_ACCEPTED || align_test_state == ALIGN_TEST_RETURNED)
+      if (wireless_scan && align_test_state == ALIGN_TEST_RETURNED)
       {
+        Align_AdvanceScan(now_ms, ALIGN_SIM_DISTANCE_MM);
+      }
+      else if (align_test_state == ALIGN_TEST_ACCEPTED || align_test_state == ALIGN_TEST_RETURNED)
+      {
+        align_session_state = ALIGN_SESSION_DONE;
+      }
+      else if (align_test_state == ALIGN_TEST_ABORTED)
+      {
+        align_session_state = ALIGN_SESSION_ABORTED;
+      }
+      break;
+
+    case ALIGN_SESSION_MOVE_TO_BEST:
+      if (sim_mode != align_session_mode)
+      {
+        Drive_Stop();
+        align_test_state = ALIGN_TEST_ABORTED;
+      }
+      Align_UpdateProbe(now_ms, 0U, 0.0f);
+      if (align_test_state == ALIGN_TEST_WAIT_SAMPLE)
+      {
+        align_test_state = ALIGN_TEST_ACCEPTED;
         align_session_state = ALIGN_SESSION_DONE;
       }
       else if (align_test_state == ALIGN_TEST_ABORTED)
@@ -540,6 +1000,7 @@ static void Align_UpdateSession(uint32_t now_ms, uint8_t start_pressed)
 
     case ALIGN_SESSION_DONE:
     case ALIGN_SESSION_ABORTED:
+    case ALIGN_SESSION_TARGET_NOT_REACHED:
       Drive_Stop();
       break;
   }
@@ -637,18 +1098,7 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
     Nrf24RxTest_HandleRequest();
-
-    if (bq_i2c_read_request != 0U)
-    {
-      uint8_t part_info;
-      HAL_StatusTypeDef status = HAL_I2C_Mem_Read(
-          &hi2c1, BQ25798_I2C_ADDR_7BIT << 1, BQ25798_REG_PART_INFO,
-          I2C_MEMADD_SIZE_8BIT, &part_info, 1U, 5U);
-
-      bq_part_info = (status == HAL_OK) ? part_info : 0xFFU;
-      bq_i2c_hal_status = (uint8_t)status;
-      bq_i2c_read_request = 0U;
-    }
+    Bq25798_HandleReadRequest(&hi2c1);
 
     uint32_t now_ms = HAL_GetTick();
 
@@ -701,6 +1151,7 @@ int main(void)
       uint8_t manual_request = drive_test_apply;
       if (manual_request != 0U)
       {
+        align_sim_charge_requested = 0U;
         DriveTestMotion motion = drive_test_motion;
         float rpm = drive_test_rpm;
         if (Align_TestIsRunning())

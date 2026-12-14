@@ -13,6 +13,15 @@ static volatile uint8_t nrf_rx_result = 0xFFU;
 static volatile uint32_t nrf_rx_packet_count = 0U;
 static volatile Nrf24PowerSample nrf_rx_sample;
 static Nrf24Link nrf_link;
+static volatile uint32_t align_start_session_id;
+static volatile uint8_t align_start_result = 0xFFU;
+
+static volatile uint8_t align_sample_result = 0xFFU;
+static volatile uint32_t align_sample_request_id;
+static volatile uint32_t align_sample_received_id;
+static uint32_t sample_wait_ms;
+static uint32_t last_query_ms;
+enum { SAMPLE_RETRY_MS = 25U, SAMPLE_TIMEOUT_MS = 500U };
 
 static HAL_StatusTypeDef NRF_Transfer(SPI_HandleTypeDef *spi, uint8_t *tx,
                                      uint8_t *rx, uint16_t size)
@@ -45,10 +54,17 @@ static void NRF_DelayUs(void *context, uint32_t us)
   }
 }
 
+static uint32_t NRF_NowMs(void *context)
+{
+  (void)context;
+  return HAL_GetTick();
+}
+
 static Nrf24Bus nrf_bus = {
     .transfer = NRF_BusTransfer,
     .set_ce = NRF_SetCe,
     .delay_us = NRF_DelayUs,
+    .now_ms = NRF_NowMs,
 };
 
 static void NRF_TestReadSetupAw(void)
@@ -81,6 +97,69 @@ void Nrf24RxTest_Init(SPI_HandleTypeDef *spi)
 
 void Nrf24RxTest_HandleRequest(void)
 {
+  if (nrf_link.tx_pending)
+  {
+    Nrf24Result result = Nrf24_PollTx(&nrf_link);
+    if (result == NRF24_PENDING)
+      return;
+    if (align_start_result == NRF24_PENDING)
+    {
+      align_start_result = (uint8_t)result;
+      if (result == NRF24_OK)
+      {
+        /* Discard any ACK queued for an earlier START. */
+        uint8_t discarded[NRF24_PAYLOAD_SIZE];
+        result = Nrf24_ReadAckPayload(&nrf_link, discarded);
+        if (result != NRF24_OK && result != NRF24_EMPTY)
+          align_start_result = (uint8_t)result;
+      }
+    }
+    else if (result == NRF24_OK)
+    {
+      uint8_t payload[NRF24_PAYLOAD_SIZE];
+      result = Nrf24_ReadAckPayload(&nrf_link, payload);
+      if (result == NRF24_OK)
+      {
+        Nrf24SessionSample sample;
+        Nrf24_DecodeSessionSample(&sample, payload);
+        if (sample.session_id == align_start_session_id &&
+            sample.measurement_id == align_sample_request_id)
+        {
+          nrf_rx_sample = (Nrf24PowerSample){
+            .sequence = sample.session_id,
+            .vin_mv = sample.vin_mv,
+            .iin_ma = sample.iin_ma,
+            .pin_mw = (uint32_t)sample.vin_mv * sample.iin_ma / 1000U,
+          };
+          align_sample_received_id = sample.measurement_id;
+          ++nrf_rx_packet_count;
+          align_sample_result = NRF24_OK;
+        }
+      }
+      else if (result != NRF24_EMPTY)
+        align_sample_result = (uint8_t)result;
+    }
+    else if (result != NRF24_RETRY_LIMIT)
+      align_sample_result = (uint8_t)result;
+    return;
+  }
+  if (align_sample_result == NRF24_PENDING)
+  {
+    uint32_t now = HAL_GetTick();
+    if (now - sample_wait_ms >= SAMPLE_TIMEOUT_MS)
+      align_sample_result = NRF24_TIMEOUT;
+    else if (now - last_query_ms >= SAMPLE_RETRY_MS)
+    {
+      /* A later ACK can contain the response prepared for this same request. */
+      uint8_t query[NRF24_PAYLOAD_SIZE];
+      Nrf24_EncodeSampleRequest(query, align_start_session_id, align_sample_request_id);
+      Nrf24Result result = Nrf24_StartTx(&nrf_link, query);
+      if (result != NRF24_OK)
+        align_sample_result = (uint8_t)result;
+      last_query_ms = now;
+    }
+    return;
+  }
   const uint8_t request = nrf_spi_read_request;
   if (request == 0U)
   {
@@ -99,7 +178,7 @@ void Nrf24RxTest_HandleRequest(void)
 
 void Nrf24RxTest_Poll(void)
 {
-  if (!nrf_link.ready)
+  if (!nrf_link.ready || nrf_link.role != NRF24_PRX)
   {
     return;
   }
@@ -118,4 +197,59 @@ void Nrf24RxTest_Poll(void)
     nrf_rx_packet_count++;
   }
   nrf_rx_result = (uint8_t)result;
+}
+
+void Nrf24Rx_SendStart(void)
+{
+  align_sample_result = 0xFFU;
+  align_sample_request_id = 0U;
+  align_sample_received_id = 0U;
+  nrf_rx_sample = (Nrf24PowerSample){0};
+  if (++align_start_session_id == 0U)
+    align_start_session_id = 1U;
+
+  Nrf24Result result = Nrf24_InitStartPipe(&nrf_link, &nrf_bus, NRF24_PTX);
+  if (result == NRF24_OK)
+  {
+    uint8_t payload[NRF24_PAYLOAD_SIZE];
+    Nrf24_EncodeStart(payload, align_start_session_id);
+    result = Nrf24_StartTx(&nrf_link, payload);
+  }
+  align_start_result = (result == NRF24_OK) ? NRF24_PENDING : (uint8_t)result;
+}
+
+bool Nrf24Rx_StartFailed(void)
+{
+  return (align_start_result != NRF24_PENDING && align_start_result != NRF24_OK) ||
+         (align_sample_result != 0xFFU && align_sample_result != NRF24_PENDING &&
+          align_sample_result != NRF24_OK);
+}
+
+bool Nrf24Rx_StartReady(void)
+{
+  return align_start_result == NRF24_OK;
+}
+
+void Nrf24Rx_RequestSample(void)
+{
+  if (align_sample_result == NRF24_PENDING)
+    return;
+  if (!Nrf24Rx_StartReady() || !nrf_link.ready || nrf_link.role != NRF24_PTX ||
+      align_sample_request_id == UINT32_MAX)
+  {
+    align_sample_result = NRF24_BAD_STATE;
+    return;
+  }
+
+  ++align_sample_request_id;
+  sample_wait_ms = last_query_ms = HAL_GetTick();
+  align_sample_result = NRF24_PENDING;
+}
+
+bool Nrf24Rx_GetSessionSample(Nrf24PowerSample *sample)
+{
+  if (align_sample_result != NRF24_OK)
+    return false;
+  *sample = nrf_rx_sample;
+  return true;
 }

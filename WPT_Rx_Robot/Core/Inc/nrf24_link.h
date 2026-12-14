@@ -35,6 +35,7 @@ typedef struct
     Nrf24Bus bus;
     Nrf24Role role;
     bool ready;
+    bool dynamic_payload;
     bool tx_pending;
     uint32_t tx_started_ms;
 } Nrf24Link;
@@ -47,9 +48,31 @@ typedef struct
     uint32_t pin_mw;
 } Nrf24PowerSample;
 
+typedef struct
+{
+    uint32_t session_id;
+    uint32_t measurement_id;
+    uint16_t vin_mv;
+    uint16_t iin_ma;
+} Nrf24SessionSample;
+
 /* Run after power-on, before init. CE is held low and the channel is restored. */
 Nrf24Result Nrf24_Probe(const Nrf24Bus *bus);
 Nrf24Result Nrf24_Init(Nrf24Link *link, const Nrf24Bus *bus, Nrf24Role role);
+Nrf24Result Nrf24_InitStartPipe(Nrf24Link *link, const Nrf24Bus *bus, Nrf24Role role);
+/* A NULL payload discards any ACK left over from the previous session. */
+Nrf24Result Nrf24_SetAckPayload(Nrf24Link *link, const uint8_t payload[NRF24_PAYLOAD_SIZE]);
+Nrf24Result Nrf24_ReadAckPayload(Nrf24Link *link, uint8_t payload[NRF24_PAYLOAD_SIZE]);
+void Nrf24_EncodeSampleRequest(uint8_t payload[NRF24_PAYLOAD_SIZE],
+                               uint32_t session_id, uint32_t measurement_id);
+bool Nrf24_DecodeSampleRequest(const uint8_t payload[NRF24_PAYLOAD_SIZE],
+                               uint32_t *session_id, uint32_t *measurement_id);
+void Nrf24_EncodeSessionSample(uint8_t payload[NRF24_PAYLOAD_SIZE],
+                               const Nrf24SessionSample *sample);
+void Nrf24_DecodeSessionSample(Nrf24SessionSample *sample,
+                               const uint8_t payload[NRF24_PAYLOAD_SIZE]);
+void Nrf24_EncodeStart(uint8_t payload[NRF24_PAYLOAD_SIZE], uint32_t session);
+bool Nrf24_DecodeStart(const uint8_t payload[NRF24_PAYLOAD_SIZE], uint32_t *session);
 Nrf24Result Nrf24_StartTx(Nrf24Link *link, const uint8_t payload[NRF24_PAYLOAD_SIZE]);
 Nrf24Result Nrf24_PollTx(Nrf24Link *link);
 Nrf24Result Nrf24_TryReceive(Nrf24Link *link, uint8_t payload[NRF24_PAYLOAD_SIZE]);
