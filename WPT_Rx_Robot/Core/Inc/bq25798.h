@@ -7,6 +7,7 @@ typedef struct
 {
   uint16_t vbus_mv;
   int16_t ibus_ma;
+  uint16_t vbat_mv;
 } Bq25798InputSample;
 
 /* HAL_OK means started. HAL_BUSY means a sample is in progress or a result is unread. */

@@ -43,10 +43,15 @@
 #define ALIGN_TEST_MOVE_TIMEOUT_MS 15000U
 #define ALIGN_TEST_STOPPED_RPM 1.0f
 #define ALIGN_SIM_STEP_DELAY_MS 500U
-#define ALIGN_SIM_DISTANCE_MM 50.0f
-#define ALIGN_SIM_RPM 10.0f
+#define ALIGN_PROBE_DISTANCE_MM 50.0f
+#define ALIGN_PROBE_RPM 10.0f
 #define ALIGN_SEARCH_MIN_STEP_MM 12.5f
 #define ALIGN_SEARCH_MAX_ROUNDS 8U
+#define ALIGN_VBUS_SEARCH_INITIAL_STEP_MM 10.0f
+#define ALIGN_VBUS_SEARCH_MIN_STEP_MM 2.5f
+#define ALIGN_VBUS_SEARCH_MAX_ACCEPTED_MOVES 8U
+#define ALIGN_VBUS_SEARCH_SAMPLE_COUNT 3U
+#define ALIGN_VBUS_SEARCH_DEFAULT_IMPROVEMENT_MV 50U
 #define ALIGN_SIM_TX_MV 12000U
 #define ALIGN_SIM_TX_MA 500U
 #define ALIGN_SIM_RX_MV 12000U
@@ -185,6 +190,12 @@ typedef enum
 
 typedef enum
 {
+  ALIGN_METHOD_VBUS = 0,
+  ALIGN_METHOD_EFFICIENCY = 1,
+} AlignMethod;
+
+typedef enum
+{
   ALIGN_SIM_OFF = 0,
   ALIGN_SIM_IMPROVED = 1,
   ALIGN_SIM_DEGRADED = 2,
@@ -205,6 +216,7 @@ static const struct
   { DRIVE_TEST_LEFT_DISTANCE, 340 },
   { DRIVE_TEST_RIGHT_DISTANCE, ALIGN_SIM_IMPROVED_MA },
 };
+enum { ALIGN_SCAN_DIRECTION_COUNT = sizeof(align_scan_probes) / sizeof(align_scan_probes[0]) };
 static volatile uint8_t align_scan_completed_count;
 /* STRAIGHT indicates that the baseline is still the best position. */
 static volatile DriveTestMotion align_scan_best_motion;
@@ -224,13 +236,44 @@ static float align_search_origin_forward_mm;
 static float align_search_origin_left_mm;
 
 static volatile AlignSessionState align_session_state = ALIGN_SESSION_IDLE;
+/* Debugger: the selected method takes effect on the next B1 session. */
+static volatile AlignMethod align_method = ALIGN_METHOD_VBUS;
+static AlignMethod align_session_method = ALIGN_METHOD_VBUS;
 static uint8_t align_wireless_session;
 static AlignSimMode align_session_mode;
+static volatile uint16_t align_baseline_vbus_mv;
+static volatile uint16_t align_candidate_vbus_mv;
+/* Select 0 for stationary, 1 for forward, 2 for a four-direction scan, or 3 for a repeated search. */
+static volatile uint8_t align_vbus_probe_enable = 3U;
+static volatile uint16_t align_vbus_min_improvement_mv;
+/* Repeated search settings. A zero target disables early stopping by voltage. */
+static volatile uint16_t align_vbus_search_target_mv = 15000U;
+static volatile uint16_t align_vbus_search_min_improvement_mv = ALIGN_VBUS_SEARCH_DEFAULT_IMPROVEMENT_MV;
+static volatile float align_vbus_search_step_mm;
+static volatile uint8_t align_vbus_accepted_count;
+static volatile uint16_t align_vbus_candidates_mv[ALIGN_SCAN_DIRECTION_COUNT];
+static volatile uint8_t align_vbus_probe_count;
+/* DRIVE_TEST_STRAIGHT indicates that the baseline was kept. */
+static volatile DriveTestMotion align_vbus_best_motion;
+static volatile uint16_t align_vbus_best_mv;
+static uint8_t align_vbus_probe_limit;
+static bool align_vbus_search_active;
+static uint16_t align_vbus_session_target_mv;
+static uint16_t align_vbus_session_min_improvement_mv;
+static uint8_t align_vbus_preferred_direction;
+static uint8_t align_vbus_direction;
+static uint8_t align_vbus_rejected_directions;
+static uint8_t align_vbus_sample_count;
+static uint32_t align_vbus_sample_sum_mv;
+static uint16_t align_vbus_sample_min_mv;
+static float align_vbus_origin_forward_mm;
+static float align_vbus_origin_left_mm;
 static volatile uint32_t align_baseline_tx_mw;
 static volatile int32_t align_baseline_rx_mw;
 static volatile uint8_t align_baseline_rx_status = 0xFFU;
-static Bq25798InputSample align_baseline_rx_sample;
-static bool align_baseline_rx_pending;
+static volatile uint8_t align_candidate_rx_status = 0xFFU;
+static Bq25798InputSample align_rx_sample;
+static volatile uint8_t *align_pending_rx_status;
 static volatile uint32_t align_candidate_tx_mw;
 /* Debugger: select the test mode, then press B1. */
 static volatile AlignSimMode align_sim_mode = ALIGN_SIM_OFF;
@@ -418,11 +461,10 @@ static float Align_CalculateEfficiencyPct(uint32_t tx_mv, uint32_t tx_ma,
   return (rx_power_uw / tx_power_uw) * 100.0f;
 }
 
-static void Align_StartProbe(uint32_t now_ms, DriveTestMotion motion,
-                             float rpm, float distance_mm, float baseline_pct)
+static void Align_BeginProbeMove(uint32_t now_ms, DriveTestMotion motion,
+                                 float rpm, float distance_mm)
 {
-  if (!(baseline_pct >= 0.0f && baseline_pct <= 100.0f) ||
-      lf_target_rpm_cmd != 0.0f || lr_target_rpm_cmd != 0.0f ||
+  if (lf_target_rpm_cmd != 0.0f || lr_target_rpm_cmd != 0.0f ||
       rf_target_rpm_cmd != 0.0f || rr_target_rpm_cmd != 0.0f ||
       !Align_WheelsStopped())
   {
@@ -441,17 +483,31 @@ static void Align_StartProbe(uint32_t now_ms, DriveTestMotion motion,
       return;
   }
 
-  align_baseline_pct = baseline_pct;
   align_move_rpm = rpm;
   Drive_ApplyTestMotion(motion, align_move_rpm, distance_mm);
   align_phase_started_ms = now_ms;
   align_test_state = drive_distance_active ? ALIGN_TEST_MOVING_OUT : ALIGN_TEST_ABORTED;
 }
 
-static float Align_ProbeTravelMm(void)
+static void Align_StartProbe(uint32_t now_ms, DriveTestMotion motion,
+                             float rpm, float distance_mm, float baseline_pct)
+{
+  if (!(baseline_pct >= 0.0f && baseline_pct <= 100.0f))
+  {
+    align_test_state = ALIGN_TEST_ABORTED;
+    return;
+  }
+  Align_BeginProbeMove(now_ms, motion, rpm, distance_mm);
+  if (align_test_state == ALIGN_TEST_MOVING_OUT)
+  {
+    align_baseline_pct = baseline_pct;
+  }
+}
+
+static float Align_ProbeTravelFromMm(float origin_mm)
 {
   const float position_mm = drive_distance_is_lateral ? drive_left_mm : drive_forward_mm;
-  const float traveled_mm = position_mm - drive_distance_start_mm;
+  const float traveled_mm = position_mm - origin_mm;
   return (drive_distance_target_mm > 0.0f) ? traveled_mm : -traveled_mm;
 }
 
@@ -511,7 +567,7 @@ static void Align_UpdateProbe(uint32_t now_ms, uint8_t submit, float sample_pct)
           break;
         }
 
-        Align_StartReturn(now_ms, Align_ProbeTravelMm());
+        Align_StartReturn(now_ms, Align_ProbeTravelFromMm(drive_distance_start_mm));
       }
       break;
 
@@ -522,14 +578,14 @@ static void Align_UpdateProbe(uint32_t now_ms, uint8_t submit, float sample_pct)
 
 static void Align_StartSimProbe(uint32_t now_ms, DriveTestMotion motion, float baseline_pct)
 {
-  Align_StartProbe(now_ms, motion, ALIGN_SIM_RPM, ALIGN_SIM_DISTANCE_MM, baseline_pct);
+  Align_StartProbe(now_ms, motion, ALIGN_PROBE_RPM, ALIGN_PROBE_DISTANCE_MM, baseline_pct);
   align_session_state = (align_test_state == ALIGN_TEST_MOVING_OUT)
                           ? ALIGN_SESSION_PROBE_MOVE : ALIGN_SESSION_ABORTED;
 }
 
 static void Align_RecordScanCandidate(uint32_t now_ms, float candidate_pct)
 {
-  const float travel_mm = Align_ProbeTravelMm();
+  const float travel_mm = Align_ProbeTravelFromMm(drive_distance_start_mm);
   Align_StartReturn(now_ms, travel_mm);
   if (align_test_state == ALIGN_TEST_RETURNING)
   {
@@ -545,16 +601,16 @@ static void Align_RecordScanCandidate(uint32_t now_ms, float candidate_pct)
 
 static void Align_AdvanceScan(uint32_t now_ms, float distance_mm)
 {
-  if (align_scan_completed_count < sizeof(align_scan_probes) / sizeof(align_scan_probes[0]))
+  if (align_scan_completed_count < ALIGN_SCAN_DIRECTION_COUNT)
   {
     Align_StartProbe(now_ms, align_scan_probes[align_scan_completed_count].motion,
-                     ALIGN_SIM_RPM, distance_mm, align_baseline_pct);
+                     ALIGN_PROBE_RPM, distance_mm, align_baseline_pct);
     align_session_state = (align_test_state == ALIGN_TEST_MOVING_OUT)
                             ? ALIGN_SESSION_PROBE_MOVE : ALIGN_SESSION_ABORTED;
   }
   else if (align_scan_best_distance_mm > 0.0f)
   {
-    Align_StartProbe(now_ms, align_scan_best_motion, ALIGN_SIM_RPM,
+    Align_StartProbe(now_ms, align_scan_best_motion, ALIGN_PROBE_RPM,
                      align_scan_best_distance_mm, align_baseline_pct);
     align_session_state = (align_test_state == ALIGN_TEST_MOVING_OUT)
                             ? ALIGN_SESSION_MOVE_TO_BEST : ALIGN_SESSION_ABORTED;
@@ -684,9 +740,21 @@ static void Align_UpdateSearch(uint32_t now_ms, AlignSimMode sim_mode)
   }
 }
 
-static void Align_PollBaselineRx(void)
+static bool Align_StartRxSample(volatile uint8_t *sample_status)
 {
-  if (!align_baseline_rx_pending)
+  const HAL_StatusTypeDef status = Bq25798_StartInputSample(&hi2c1);
+  *sample_status = (status == HAL_OK) ? HAL_BUSY : (uint8_t)status;
+  if (status == HAL_OK)
+  {
+    align_pending_rx_status = sample_status;
+  }
+  return status == HAL_OK;
+}
+
+static void Align_PollRxSample(void)
+{
+  volatile uint8_t *sample_status = align_pending_rx_status;
+  if (sample_status == NULL)
   {
     return;
   }
@@ -697,22 +765,276 @@ static void Align_PollBaselineRx(void)
   {
     return;
   }
-  align_baseline_rx_pending = false;
+  align_pending_rx_status = NULL;
 
   /* Release the ADC result even if the session was interrupted. */
-  const bool use_sample = align_session_state == ALIGN_SESSION_WAIT_BASELINE &&
-                          align_session_mode == ALIGN_MEASURE_BASELINE;
-  align_baseline_rx_status = use_sample ? (uint8_t)status : 0xFFU;
+  const bool vbus_method = align_session_method == ALIGN_METHOD_VBUS;
+  const bool use_sample = (sample_status == &align_baseline_rx_status &&
+                           align_session_state == ALIGN_SESSION_WAIT_BASELINE &&
+                           (vbus_method || align_session_mode == ALIGN_MEASURE_BASELINE)) ||
+                          (sample_status == &align_candidate_rx_status && vbus_method &&
+                           align_session_state == ALIGN_SESSION_WAIT_CANDIDATE);
+  *sample_status = use_sample ? (uint8_t)status : 0xFFU;
   if (use_sample && status == HAL_OK)
   {
-    align_baseline_rx_sample = sample;
-    align_baseline_rx_mw = (int32_t)sample.vbus_mv * sample.ibus_ma / 1000;
+    align_rx_sample = sample;
+    if (!vbus_method)
+    {
+      align_baseline_rx_mw = (int32_t)sample.vbus_mv * sample.ibus_ma / 1000;
+    }
+  }
+}
+
+static bool Align_VbusIsActive(void)
+{
+  return align_session_method == ALIGN_METHOD_VBUS &&
+         (align_session_state == ALIGN_SESSION_PREPARING || align_session_state == ALIGN_SESSION_WAIT_BASELINE ||
+          align_session_state == ALIGN_SESSION_PROBE_MOVE || align_session_state == ALIGN_SESSION_WAIT_CANDIDATE);
+}
+
+static void Align_AbortVbus(void)
+{
+  Drive_Stop();
+  align_test_state = ALIGN_TEST_ABORTED;
+  align_session_state = ALIGN_SESSION_ABORTED;
+}
+
+static void Align_FinishVbusScan(void)
+{
+  uint16_t best_mv = align_baseline_vbus_mv;
+  DriveTestMotion best_motion = DRIVE_TEST_STRAIGHT;
+  const uint32_t improvement_limit_mv = (uint32_t)best_mv + align_vbus_session_min_improvement_mv;
+
+  for (uint8_t i = 0; i < align_vbus_probe_count; ++i)
+  {
+    const uint16_t candidate_mv = align_vbus_candidates_mv[i];
+    if (candidate_mv > best_mv && candidate_mv > improvement_limit_mv)
+    {
+      best_mv = candidate_mv;
+      best_motion = align_scan_probes[i].motion;
+    }
+  }
+
+  align_vbus_best_mv = best_mv;
+  align_vbus_best_motion = best_motion;
+  align_session_state = ALIGN_SESSION_DONE;
+}
+
+static void Align_ResetVbusSamples(void)
+{
+  align_vbus_sample_count = 0U;
+  align_vbus_sample_sum_mv = 0U;
+  align_vbus_sample_min_mv = UINT16_MAX;
+}
+
+static void Align_FinishVbusSearch(bool target_reached)
+{
+  Drive_Stop();
+  align_session_state = (target_reached || align_vbus_session_target_mv == 0U)
+                          ? ALIGN_SESSION_DONE : ALIGN_SESSION_TARGET_NOT_REACHED;
+}
+
+static void Align_BeginNextVbusProbe(uint32_t now_ms)
+{
+  float step_mm = ALIGN_PROBE_DISTANCE_MM;
+  if (align_vbus_search_active)
+  {
+    if (align_vbus_rejected_directions == ALIGN_SCAN_DIRECTION_COUNT)
+    {
+      if (align_vbus_search_step_mm <= ALIGN_VBUS_SEARCH_MIN_STEP_MM)
+      {
+        Align_FinishVbusSearch(false);
+        return;
+      }
+      align_vbus_search_step_mm *= 0.5f;
+      align_vbus_rejected_directions = 0U;
+    }
+    align_vbus_direction = (align_vbus_preferred_direction + align_vbus_rejected_directions) %
+                          ALIGN_SCAN_DIRECTION_COUNT;
+    step_mm = align_vbus_search_step_mm;
+  }
+  else if (align_vbus_probe_count >= align_vbus_probe_limit)
+  {
+    Align_FinishVbusScan();
+    return;
+  }
+  else
+  {
+    align_vbus_direction = align_vbus_probe_count;
+  }
+
+  Align_ResetVbusSamples();
+  Align_BeginProbeMove(now_ms, align_scan_probes[align_vbus_direction].motion,
+                       ALIGN_PROBE_RPM, step_mm);
+  if (align_test_state == ALIGN_TEST_MOVING_OUT)
+  {
+    align_session_state = ALIGN_SESSION_PROBE_MOVE;
+  }
+  else
+  {
+    Align_AbortVbus();
+  }
+}
+
+static void Align_UpdateVbus(uint32_t now_ms, uint8_t start_pressed)
+{
+  if (start_pressed || HAL_GPIO_ReadPin(BQ_CE_N_GPIO_Port, BQ_CE_N_Pin) != GPIO_PIN_SET)
+  {
+    Align_AbortVbus();
+    return;
+  }
+
+  if (align_session_state == ALIGN_SESSION_PREPARING)
+  {
+    Drive_Stop();
+    if (!Align_WheelsStopped())
+    {
+      align_session_phase_started_ms = now_ms;
+    }
+    else if (now_ms - align_session_phase_started_ms >= ALIGN_TEST_SETTLE_MS)
+    {
+      if (Align_StartRxSample(&align_baseline_rx_status))
+      {
+        align_session_state = ALIGN_SESSION_WAIT_BASELINE;
+      }
+      else
+      {
+        Align_AbortVbus();
+      }
+    }
+    return;
+  }
+
+  if (align_session_state == ALIGN_SESSION_PROBE_MOVE)
+  {
+    Align_UpdateProbe(now_ms, 0U, 0.0f);
+    if (align_test_state == ALIGN_TEST_WAIT_SAMPLE)
+    {
+      if (Align_StartRxSample(&align_candidate_rx_status))
+      {
+        align_session_state = ALIGN_SESSION_WAIT_CANDIDATE;
+      }
+      else
+      {
+        Align_AbortVbus();
+      }
+    }
+    else if (align_test_state == ALIGN_TEST_RETURNED)
+    {
+      ++align_vbus_probe_count;
+      if (align_vbus_search_active)
+      {
+        ++align_vbus_rejected_directions;
+      }
+      Align_BeginNextVbusProbe(now_ms);
+    }
+    else if (align_test_state == ALIGN_TEST_ABORTED)
+    {
+      Align_AbortVbus();
+    }
+    return;
+  }
+
+  Drive_Stop();
+  if (!Align_WheelsStopped())
+  {
+    Align_AbortVbus();
+    return;
+  }
+  if (align_pending_rx_status != NULL)
+  {
+    return;
+  }
+
+  const bool baseline = align_session_state == ALIGN_SESSION_WAIT_BASELINE;
+  volatile uint8_t *status = baseline ? &align_baseline_rx_status : &align_candidate_rx_status;
+  if (*status != HAL_OK)
+  {
+    Align_AbortVbus();
+    return;
+  }
+
+  uint16_t sample_mv = align_rx_sample.vbus_mv;
+  bool target_reached = false;
+  if (align_vbus_search_active)
+  {
+    align_vbus_sample_sum_mv += sample_mv;
+    if (sample_mv < align_vbus_sample_min_mv)
+    {
+      align_vbus_sample_min_mv = sample_mv;
+    }
+    if (++align_vbus_sample_count < ALIGN_VBUS_SEARCH_SAMPLE_COUNT)
+    {
+      if (!Align_StartRxSample(status))
+      {
+        Align_AbortVbus();
+      }
+      return;
+    }
+    sample_mv = (uint16_t)(align_vbus_sample_sum_mv / ALIGN_VBUS_SEARCH_SAMPLE_COUNT);
+    target_reached = align_vbus_session_target_mv != 0U &&
+                     align_vbus_sample_min_mv >= align_vbus_session_target_mv;
+  }
+
+  if (baseline)
+  {
+    align_baseline_vbus_mv = sample_mv;
+    align_vbus_origin_forward_mm = drive_forward_mm;
+    align_vbus_origin_left_mm = drive_left_mm;
+    if (align_vbus_search_active)
+    {
+      align_vbus_best_mv = sample_mv;
+    }
+    if (target_reached)
+    {
+      Align_FinishVbusSearch(true);
+    }
+    else
+    {
+      Align_BeginNextVbusProbe(now_ms);
+    }
+    return;
+  }
+
+  align_candidate_vbus_mv = sample_mv;
+  align_vbus_candidates_mv[align_vbus_direction] = sample_mv;
+  const uint32_t improvement_limit_mv = (uint32_t)align_vbus_best_mv + align_vbus_session_min_improvement_mv;
+  if (align_vbus_search_active && (target_reached || sample_mv > improvement_limit_mv))
+  {
+    align_vbus_best_mv = sample_mv;
+    align_vbus_best_motion = align_scan_probes[align_vbus_direction].motion;
+    align_vbus_origin_forward_mm = drive_forward_mm;
+    align_vbus_origin_left_mm = drive_left_mm;
+    align_vbus_preferred_direction = align_vbus_direction;
+    align_vbus_rejected_directions = 0U;
+    align_test_state = ALIGN_TEST_ACCEPTED;
+    ++align_vbus_accepted_count;
+    if (target_reached || align_vbus_accepted_count >= ALIGN_VBUS_SEARCH_MAX_ACCEPTED_MOVES)
+    {
+      Align_FinishVbusSearch(target_reached);
+    }
+    else
+    {
+      Align_BeginNextVbusProbe(now_ms);
+    }
+    return;
+  }
+
+  const float origin_mm = drive_distance_is_lateral ? align_vbus_origin_left_mm : align_vbus_origin_forward_mm;
+  Align_StartReturn(now_ms, Align_ProbeTravelFromMm(origin_mm));
+  if (align_test_state == ALIGN_TEST_ABORTED)
+  {
+    Align_AbortVbus();
+  }
+  else
+  {
+    align_session_state = ALIGN_SESSION_PROBE_MOVE;
   }
 }
 
 static void Align_UpdateSession(uint32_t now_ms, uint8_t start_pressed)
 {
-  Align_PollBaselineRx();
+  Align_PollRxSample();
 
   AlignSimMode sim_mode = align_sim_mode;
   uint8_t sim_enabled = sim_mode == ALIGN_SIM_IMPROVED || sim_mode == ALIGN_SIM_DEGRADED;
@@ -735,12 +1057,45 @@ static void Align_UpdateSession(uint32_t now_ms, uint8_t start_pressed)
     align_test_state = ALIGN_TEST_IDLE;
     align_session_phase_started_ms = now_ms;
     align_session_state = ALIGN_SESSION_PREPARING;
+    align_session_method = align_method;
+    align_sim_charge_requested = 0U;
+    align_baseline_vbus_mv = 0U;
+    align_candidate_vbus_mv = 0U;
+    align_baseline_rx_status = 0xFFU;
+    align_candidate_rx_status = 0xFFU;
+    if (align_session_method == ALIGN_METHOD_VBUS)
+    {
+      const uint8_t probe_mode = align_vbus_probe_enable;
+      align_vbus_search_active = probe_mode == 3U;
+      align_vbus_probe_limit = (probe_mode == 2U) ? ALIGN_SCAN_DIRECTION_COUNT : (probe_mode != 0U);
+      align_vbus_probe_count = 0U;
+      align_vbus_session_min_improvement_mv = align_vbus_search_active ? align_vbus_search_min_improvement_mv
+                                                                     : align_vbus_min_improvement_mv;
+      align_vbus_session_target_mv = align_vbus_search_active ? align_vbus_search_target_mv : 0U;
+      align_vbus_search_step_mm = align_vbus_search_active ? ALIGN_VBUS_SEARCH_INITIAL_STEP_MM : 0.0f;
+      align_vbus_accepted_count = 0U;
+      align_vbus_preferred_direction = 0U;
+      align_vbus_rejected_directions = 0U;
+      Align_ResetVbusSamples();
+      align_vbus_best_mv = 0U;
+      align_vbus_best_motion = DRIVE_TEST_STRAIGHT;
+      for (uint8_t i = 0; i < ALIGN_SCAN_DIRECTION_COUNT; ++i)
+      {
+        align_vbus_candidates_mv[i] = 0U;
+      }
+      HAL_GPIO_WritePin(BQ_CE_N_GPIO_Port, BQ_CE_N_Pin, GPIO_PIN_SET);
+      return;
+    }
+    if (align_session_method != ALIGN_METHOD_EFFICIENCY)
+    {
+      align_session_state = ALIGN_SESSION_ABORTED;
+      return;
+    }
+
     align_wireless_session = !sim_enabled && sim_mode != ALIGN_SIM_SEARCH;
     align_session_mode = sim_mode;
-    align_sim_charge_requested = 0U;
     align_baseline_tx_mw = 0U;
     align_baseline_rx_mw = 0;
-    align_baseline_rx_status = 0xFFU;
     if (sim_mode == ALIGN_MEASURE_BASELINE)
     {
       align_baseline_pct = NAN;
@@ -758,7 +1113,7 @@ static void Align_UpdateSession(uint32_t now_ms, uint8_t start_pressed)
       align_search_peak_pct = align_sim_peak_pct;
       align_search_stop_pct = target_pct - tolerance_pct;
       align_search_round = 0U;
-      align_search_step_mm = ALIGN_SIM_DISTANCE_MM;
+      align_search_step_mm = ALIGN_PROBE_DISTANCE_MM;
       align_search_origin_forward_mm = drive_forward_mm;
       align_search_origin_left_mm = drive_left_mm;
       align_baseline_pct = NAN;
@@ -776,7 +1131,14 @@ static void Align_UpdateSession(uint32_t now_ms, uint8_t start_pressed)
     return;
   }
 
-  if (align_session_mode == ALIGN_SIM_SEARCH && align_session_state != ALIGN_SESSION_IDLE)
+  if (Align_VbusIsActive())
+  {
+    Align_UpdateVbus(now_ms, start_pressed);
+    return;
+  }
+
+  if (align_session_method == ALIGN_METHOD_EFFICIENCY && align_session_mode == ALIGN_SIM_SEARCH &&
+      align_session_state != ALIGN_SESSION_IDLE)
   {
     Align_UpdateSearch(now_ms, sim_mode);
     return;
@@ -820,17 +1182,10 @@ static void Align_UpdateSession(uint32_t now_ms, uint8_t start_pressed)
               (!wait_until_stopped ||
                now_ms - align_session_phase_started_ms >= ALIGN_TEST_SETTLE_MS))
           {
-            if (measure_baseline)
+            if (measure_baseline && !Align_StartRxSample(&align_baseline_rx_status))
             {
-              const HAL_StatusTypeDef status = Bq25798_StartInputSample(&hi2c1);
-              if (status != HAL_OK)
-              {
-                align_baseline_rx_status = (uint8_t)status;
-                align_session_state = ALIGN_SESSION_ABORTED;
-                break;
-              }
-              align_baseline_rx_pending = true;
-              align_baseline_rx_status = HAL_BUSY;
+              align_session_state = ALIGN_SESSION_ABORTED;
+              break;
             }
             Nrf24Rx_RequestSample();
             align_session_state = ALIGN_SESSION_WAIT_BASELINE;
@@ -839,7 +1194,7 @@ static void Align_UpdateSession(uint32_t now_ms, uint8_t start_pressed)
         else
         {
           if (measure_baseline && align_baseline_rx_status != HAL_OK &&
-              !align_baseline_rx_pending)
+              align_pending_rx_status == NULL)
           {
             align_session_state = ALIGN_SESSION_ABORTED;
             break;
@@ -852,7 +1207,7 @@ static void Align_UpdateSession(uint32_t now_ms, uint8_t start_pressed)
             {
               align_baseline_pct = Align_CalculateEfficiencyPct(
                   sample.vin_mv, sample.iin_ma,
-                  align_baseline_rx_sample.vbus_mv, align_baseline_rx_sample.ibus_ma);
+                  align_rx_sample.vbus_mv, align_rx_sample.ibus_ma);
               align_session_state = isfinite(align_baseline_pct)
                                       ? ALIGN_SESSION_DONE : ALIGN_SESSION_ABORTED;
             }
@@ -968,7 +1323,7 @@ static void Align_UpdateSession(uint32_t now_ms, uint8_t start_pressed)
       }
       if (wireless_scan && align_test_state == ALIGN_TEST_RETURNED)
       {
-        Align_AdvanceScan(now_ms, ALIGN_SIM_DISTANCE_MM);
+        Align_AdvanceScan(now_ms, ALIGN_PROBE_DISTANCE_MM);
       }
       else if (align_test_state == ALIGN_TEST_ACCEPTED || align_test_state == ALIGN_TEST_RETURNED)
       {
@@ -1097,7 +1452,10 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    Nrf24RxTest_HandleRequest();
+    if (!Align_VbusIsActive())
+    {
+      Nrf24RxTest_HandleRequest();
+    }
     Bq25798_HandleReadRequest(&hi2c1);
 
     uint32_t now_ms = HAL_GetTick();
@@ -1190,7 +1548,10 @@ int main(void)
       rr.target_rpm = rr_target_rpm_cmd;
       Wheel_ControlSpeed(&rr, rr_kp, rr_ki);
 
-      Nrf24RxTest_Poll();
+      if (!Align_VbusIsActive())
+      {
+        Nrf24RxTest_Poll();
+      }
     }
   }
   /* USER CODE END 3 */

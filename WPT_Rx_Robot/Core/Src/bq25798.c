@@ -8,17 +8,18 @@
 #define BQ25798_REG_ADC_DISABLE_0 0x2FU
 #define BQ25798_REG_IBUS_ADC 0x31U
 #define BQ25798_REG_VBUS_ADC 0x35U
+#define BQ25798_REG_VBAT_ADC 0x3BU
 #define BQ25798_I2C_TIMEOUT_MS 5U
 
 #define BQ25798_ADC_ENABLE (1U << 7)
 #define BQ25798_ADC_ONE_SHOT (1U << 6)
 #define BQ25798_ADC_SAMPLE_6_MS (2U << 4)
 #define BQ25798_ADC_SETTINGS (BQ25798_ADC_ONE_SHOT | BQ25798_ADC_SAMPLE_6_MS)
-#define BQ25798_ADC_IBUS_VBUS_DISABLE_MASK ((1U << 7) | (1U << 5))
+#define BQ25798_ADC_INPUT_SAMPLE_DISABLE_MASK ((1U << 7) | (1U << 5) | (1U << 4))
 #define BQ25798_ADC_POLL_MS 10U
 #define BQ25798_ADC_TIMEOUT_MS 250U
 
-/* Debugger: set to 1 to read the part information, or 2 for VBUS and IBUS. */
+/* Debugger: set to 1 to read the part information, or 2 for VBUS, IBUS, and VBAT. */
 static volatile uint8_t bq_i2c_read_request = 0U;
 static volatile uint8_t bq_i2c_hal_status = 0xFFU;
 static volatile uint8_t bq_part_info = 0xFFU;
@@ -27,6 +28,7 @@ static volatile uint8_t bq_adc_control = 0xFFU;
 static volatile uint8_t bq_adc_status_3 = 0xFFU;
 static volatile uint16_t bq_vbus_mv;
 static volatile int16_t bq_ibus_ma;
+static volatile uint16_t bq_vbat_mv;
 
 static bool adc_pending;
 static bool adc_result_reserved;
@@ -55,9 +57,9 @@ static HAL_StatusTypeDef StartAdcRead(I2C_HandleTypeDef *i2c)
     return status;
   }
 
-  if ((disabled & BQ25798_ADC_IBUS_VBUS_DISABLE_MASK) != 0U)
+  if ((disabled & BQ25798_ADC_INPUT_SAMPLE_DISABLE_MASK) != 0U)
   {
-    disabled = (uint8_t)(disabled & ~BQ25798_ADC_IBUS_VBUS_DISABLE_MASK);
+    disabled = (uint8_t)(disabled & ~BQ25798_ADC_INPUT_SAMPLE_DISABLE_MASK);
     status = WriteRegister(i2c, BQ25798_REG_ADC_DISABLE_0, disabled);
     if (status != HAL_OK)
     {
@@ -113,15 +115,20 @@ static void PollAdcRead(I2C_HandleTypeDef *i2c)
 
   if (status == HAL_OK)
   {
-    /* Read from IBUS through VBUS after the one-shot register values have settled. */
-    enum { VBUS_OFFSET = BQ25798_REG_VBUS_ADC - BQ25798_REG_IBUS_ADC };
-    uint8_t data[VBUS_OFFSET + 2U];
+    /* Read IBUS, VBUS, and VBAT from the same completed conversion. */
+    enum
+    {
+      VBUS_OFFSET = BQ25798_REG_VBUS_ADC - BQ25798_REG_IBUS_ADC,
+      VBAT_OFFSET = BQ25798_REG_VBAT_ADC - BQ25798_REG_IBUS_ADC,
+    };
+    uint8_t data[VBAT_OFFSET + 2U];
     status = ReadRegister(i2c, BQ25798_REG_IBUS_ADC, data, sizeof(data));
     if (status == HAL_OK)
     {
       uint16_t ibus_raw = ((uint16_t)data[0] << 8) | data[1];
       bq_ibus_ma = (int16_t)ibus_raw;
       bq_vbus_mv = ((uint16_t)data[VBUS_OFFSET] << 8) | data[VBUS_OFFSET + 1U];
+      bq_vbat_mv = ((uint16_t)data[VBAT_OFFSET] << 8) | data[VBAT_OFFSET + 1U];
     }
   }
 
@@ -145,6 +152,7 @@ static HAL_StatusTypeDef StartInputSample(I2C_HandleTypeDef *i2c, bool reserve_r
   bq_adc_status_3 = 0xFFU;
   bq_vbus_mv = 0U;
   bq_ibus_ma = 0;
+  bq_vbat_mv = 0U;
 
   HAL_StatusTypeDef status = StartAdcRead(i2c);
   if (status == HAL_OK)
@@ -183,6 +191,7 @@ HAL_StatusTypeDef Bq25798_TakeInputSample(Bq25798InputSample *sample)
   {
     sample->vbus_mv = bq_vbus_mv;
     sample->ibus_ma = bq_ibus_ma;
+    sample->vbat_mv = bq_vbat_mv;
   }
 
   /* Reserve HAL_BUSY in this API for conversions that are still in progress. */
