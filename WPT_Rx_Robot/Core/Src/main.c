@@ -52,6 +52,15 @@
 #define ALIGN_VBUS_SEARCH_MAX_ACCEPTED_MOVES 8U
 #define ALIGN_VBUS_SEARCH_SAMPLE_COUNT 3U
 #define ALIGN_VBUS_SEARCH_DEFAULT_IMPROVEMENT_MV 50U
+#define ALIGN_VBUS_MOCK_PEAK_MV 15200.0f
+#define ALIGN_VBUS_MOCK_CENTER_LEFT_MM 25.0f
+#define ALIGN_VBUS_MOCK_PENALTY_MV_PER_MM2 12.0f
+#define RX_VBUS_ADC_PREVIEW_PERIOD_MS 100U
+#define RX_VBUS_ADC_TIMEOUT_MS 1U
+#define RX_VBUS_ADC_VREF_MV 3300U
+#define RX_VBUS_ADC_MAX_COUNTS 4095U
+#define RX_VBUS_DIVIDER_TOTAL_KOHM 115U
+#define RX_VBUS_DIVIDER_LOWER_KOHM 15U
 #define ALIGN_SIM_TX_MV 12000U
 #define ALIGN_SIM_TX_MA 500U
 #define ALIGN_SIM_RX_MV 12000U
@@ -69,6 +78,8 @@
 /* Private variables ---------------------------------------------------------*/
 
 COM_InitTypeDef BspCOMInit;
+ADC_HandleTypeDef hadc1;
+
 I2C_HandleTypeDef hi2c1;
 
 SPI_HandleTypeDef hspi2;
@@ -243,11 +254,23 @@ static uint8_t align_wireless_session;
 static AlignSimMode align_session_mode;
 static volatile uint16_t align_baseline_vbus_mv;
 static volatile uint16_t align_candidate_vbus_mv;
+/* Set to 0 before B1 to use the BQ25798. Mock voltage takes precedence. */
+static volatile uint8_t align_vbus_adc_enable = 1U;
+static volatile bool align_vbus_adc_active;
+static volatile uint16_t rx_vbus_adc_raw;
+static volatile uint16_t rx_vbus_adc_mv;
+static volatile uint8_t rx_vbus_adc_hal_status = 0xFFU;
+static HAL_StatusTypeDef rx_vbus_adc_calibration_status;
+/* Set to 1 before B1 to use encoder-based mock voltage with the charger PCB disconnected. */
+static volatile uint8_t align_vbus_mock_enable;
+static volatile bool align_vbus_mock_active;
+static float align_vbus_mock_start_forward_mm;
+static float align_vbus_mock_start_left_mm;
 /* Select 0 for stationary, 1 for forward, 2 for a four-direction scan, or 3 for a repeated search. */
 static volatile uint8_t align_vbus_probe_enable = 3U;
 static volatile uint16_t align_vbus_min_improvement_mv;
 /* Repeated search settings. A zero target disables early stopping by voltage. */
-static volatile uint16_t align_vbus_search_target_mv = 15000U;
+static volatile uint16_t align_vbus_search_target_mv = 13000U;
 static volatile uint16_t align_vbus_search_min_improvement_mv = ALIGN_VBUS_SEARCH_DEFAULT_IMPROVEMENT_MV;
 static volatile float align_vbus_search_step_mm;
 static volatile uint8_t align_vbus_accepted_count;
@@ -319,6 +342,7 @@ static void MX_TIM4_Init(void);
 static void MX_TIM8_Init(void);
 static void MX_SPI2_Init(void);
 static void MX_I2C1_Init(void);
+static void MX_ADC1_Init(void);
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
@@ -751,6 +775,73 @@ static bool Align_StartRxSample(volatile uint8_t *sample_status)
   return status == HAL_OK;
 }
 
+static HAL_StatusTypeDef RxVbusAdc_Read(void)
+{
+  HAL_StatusTypeDef status = rx_vbus_adc_calibration_status;
+  uint32_t raw = 0U;
+
+  if (status == HAL_OK)
+  {
+    status = HAL_ADC_Start(&hadc1);
+    if (status == HAL_OK)
+    {
+      status = HAL_ADC_PollForConversion(&hadc1, RX_VBUS_ADC_TIMEOUT_MS);
+      if (status == HAL_OK)
+      {
+        raw = HAL_ADC_GetValue(&hadc1);
+      }
+      const HAL_StatusTypeDef stop_status = HAL_ADC_Stop(&hadc1);
+      if (status == HAL_OK)
+      {
+        status = stop_status;
+      }
+    }
+  }
+
+  if (status == HAL_OK && raw >= RX_VBUS_ADC_MAX_COUNTS)
+  {
+    status = HAL_ERROR;
+  }
+
+  const uint32_t scale_denominator = RX_VBUS_ADC_MAX_COUNTS * RX_VBUS_DIVIDER_LOWER_KOHM;
+  rx_vbus_adc_raw = (uint16_t)raw;
+  rx_vbus_adc_mv = (status == HAL_OK)
+                     ? (uint16_t)((raw * RX_VBUS_ADC_VREF_MV * RX_VBUS_DIVIDER_TOTAL_KOHM +
+                                   scale_denominator / 2U) / scale_denominator)
+                     : 0U;
+  rx_vbus_adc_hal_status = (uint8_t)status;
+  return status;
+}
+
+static bool Align_StartVbusSample(volatile uint8_t *sample_status)
+{
+  if (align_vbus_adc_active)
+  {
+    const HAL_StatusTypeDef status = RxVbusAdc_Read();
+    /* A zero ADC reading is visible in preview but cannot guide a move. */
+    *sample_status = (status == HAL_OK && rx_vbus_adc_raw == 0U) ? HAL_ERROR : (uint8_t)status;
+    if (*sample_status != HAL_OK)
+    {
+      return false;
+    }
+    align_rx_sample = (Bq25798InputSample){ .vbus_mv = rx_vbus_adc_mv };
+    return true;
+  }
+
+  if (!align_vbus_mock_active)
+  {
+    return Align_StartRxSample(sample_status);
+  }
+
+  const float forward_error_mm = drive_forward_mm - align_vbus_mock_start_forward_mm;
+  const float left_error_mm = drive_left_mm - align_vbus_mock_start_left_mm - ALIGN_VBUS_MOCK_CENTER_LEFT_MM;
+  const float distance_squared_mm2 = forward_error_mm * forward_error_mm + left_error_mm * left_error_mm;
+  const float mock_mv = ALIGN_VBUS_MOCK_PEAK_MV - ALIGN_VBUS_MOCK_PENALTY_MV_PER_MM2 * distance_squared_mm2;
+  align_rx_sample = (Bq25798InputSample){ .vbus_mv = (uint16_t)fmaxf(0.0f, mock_mv) };
+  *sample_status = HAL_OK;
+  return true;
+}
+
 static void Align_PollRxSample(void)
 {
   volatile uint8_t *sample_status = align_pending_rx_status;
@@ -878,7 +969,9 @@ static void Align_BeginNextVbusProbe(uint32_t now_ms)
 
 static void Align_UpdateVbus(uint32_t now_ms, uint8_t start_pressed)
 {
-  if (start_pressed || HAL_GPIO_ReadPin(BQ_CE_N_GPIO_Port, BQ_CE_N_Pin) != GPIO_PIN_SET)
+  /* Standalone PB0 sensing does not use the BQ board or its CE_N pull-up. */
+  if (start_pressed || (!align_vbus_adc_active &&
+                        HAL_GPIO_ReadPin(BQ_CE_N_GPIO_Port, BQ_CE_N_Pin) != GPIO_PIN_SET))
   {
     Align_AbortVbus();
     return;
@@ -893,7 +986,12 @@ static void Align_UpdateVbus(uint32_t now_ms, uint8_t start_pressed)
     }
     else if (now_ms - align_session_phase_started_ms >= ALIGN_TEST_SETTLE_MS)
     {
-      if (Align_StartRxSample(&align_baseline_rx_status))
+      if (align_vbus_mock_active)
+      {
+        align_vbus_mock_start_forward_mm = drive_forward_mm;
+        align_vbus_mock_start_left_mm = drive_left_mm;
+      }
+      if (Align_StartVbusSample(&align_baseline_rx_status))
       {
         align_session_state = ALIGN_SESSION_WAIT_BASELINE;
       }
@@ -910,7 +1008,7 @@ static void Align_UpdateVbus(uint32_t now_ms, uint8_t start_pressed)
     Align_UpdateProbe(now_ms, 0U, 0.0f);
     if (align_test_state == ALIGN_TEST_WAIT_SAMPLE)
     {
-      if (Align_StartRxSample(&align_candidate_rx_status))
+      if (Align_StartVbusSample(&align_candidate_rx_status))
       {
         align_session_state = ALIGN_SESSION_WAIT_CANDIDATE;
       }
@@ -965,7 +1063,7 @@ static void Align_UpdateVbus(uint32_t now_ms, uint8_t start_pressed)
     }
     if (++align_vbus_sample_count < ALIGN_VBUS_SEARCH_SAMPLE_COUNT)
     {
-      if (!Align_StartRxSample(status))
+      if (!Align_StartVbusSample(status))
       {
         Align_AbortVbus();
       }
@@ -1058,6 +1156,9 @@ static void Align_UpdateSession(uint32_t now_ms, uint8_t start_pressed)
     align_session_phase_started_ms = now_ms;
     align_session_state = ALIGN_SESSION_PREPARING;
     align_session_method = align_method;
+    align_vbus_mock_active = align_session_method == ALIGN_METHOD_VBUS && align_vbus_mock_enable != 0U;
+    align_vbus_adc_active = align_session_method == ALIGN_METHOD_VBUS &&
+                            !align_vbus_mock_active && align_vbus_adc_enable != 0U;
     align_sim_charge_requested = 0U;
     align_baseline_vbus_mv = 0U;
     align_candidate_vbus_mv = 0U;
@@ -1400,7 +1501,9 @@ int main(void)
   MX_TIM8_Init();
   MX_SPI2_Init();
   MX_I2C1_Init();
+  MX_ADC1_Init();
   /* USER CODE BEGIN 2 */
+  rx_vbus_adc_calibration_status = HAL_ADCEx_Calibration_Start(&hadc1, ADC_SINGLE_ENDED);
   Nrf24RxTest_Init(&hspi2);
 
   if (Wheel_Start(&lf) != HAL_OK)
@@ -1442,6 +1545,7 @@ int main(void)
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   uint32_t last_control_ms = HAL_GetTick();
+  uint32_t last_vbus_preview_ms = last_control_ms;
   /* A button held at startup must be released before it can start a session. */
   align_button_sample = HAL_GPIO_ReadPin(B1_GPIO_Port, B1_Pin);
   align_button_stable = align_button_sample;
@@ -1456,7 +1560,12 @@ int main(void)
     {
       Nrf24RxTest_HandleRequest();
     }
-    Bq25798_HandleReadRequest(&hi2c1);
+    /* Finish an outstanding BQ25798 sample even if B1 selected another source next. */
+    if ((!align_vbus_mock_active && !align_vbus_adc_active) ||
+        !Align_VbusIsActive() || align_pending_rx_status != NULL)
+    {
+      Bq25798_HandleReadRequest(&hi2c1);
+    }
 
     uint32_t now_ms = HAL_GetTick();
 
@@ -1551,6 +1660,14 @@ int main(void)
       if (!Align_VbusIsActive())
       {
         Nrf24RxTest_Poll();
+        if (align_session_state == ALIGN_SESSION_IDLE && !Align_TestIsRunning() &&
+            align_method == ALIGN_METHOD_VBUS && align_vbus_adc_enable != 0U &&
+            align_vbus_mock_enable == 0U &&
+            now_ms - last_vbus_preview_ms >= RX_VBUS_ADC_PREVIEW_PERIOD_MS)
+        {
+          last_vbus_preview_ms = now_ms;
+          (void)RxVbusAdc_Read();
+        }
       }
     }
   }
@@ -1601,6 +1718,74 @@ void SystemClock_Config(void)
   {
     Error_Handler();
   }
+}
+
+/**
+  * @brief ADC1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_ADC1_Init(void)
+{
+
+  /* USER CODE BEGIN ADC1_Init 0 */
+
+  /* USER CODE END ADC1_Init 0 */
+
+  ADC_MultiModeTypeDef multimode = {0};
+  ADC_ChannelConfTypeDef sConfig = {0};
+
+  /* USER CODE BEGIN ADC1_Init 1 */
+
+  /* USER CODE END ADC1_Init 1 */
+
+  /** Common config
+  */
+  hadc1.Instance = ADC1;
+  hadc1.Init.ClockPrescaler = ADC_CLOCK_SYNC_PCLK_DIV4;
+  hadc1.Init.Resolution = ADC_RESOLUTION_12B;
+  hadc1.Init.DataAlign = ADC_DATAALIGN_RIGHT;
+  hadc1.Init.GainCompensation = 0;
+  hadc1.Init.ScanConvMode = ADC_SCAN_DISABLE;
+  hadc1.Init.EOCSelection = ADC_EOC_SINGLE_CONV;
+  hadc1.Init.LowPowerAutoWait = DISABLE;
+  hadc1.Init.ContinuousConvMode = DISABLE;
+  hadc1.Init.NbrOfConversion = 1;
+  hadc1.Init.DiscontinuousConvMode = DISABLE;
+  hadc1.Init.ExternalTrigConv = ADC_SOFTWARE_START;
+  hadc1.Init.ExternalTrigConvEdge = ADC_EXTERNALTRIGCONVEDGE_NONE;
+  hadc1.Init.DMAContinuousRequests = DISABLE;
+  hadc1.Init.Overrun = ADC_OVR_DATA_PRESERVED;
+  hadc1.Init.OversamplingMode = DISABLE;
+  if (HAL_ADC_Init(&hadc1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Configure the ADC multi-mode
+  */
+  multimode.Mode = ADC_MODE_INDEPENDENT;
+  if (HAL_ADCEx_MultiModeConfigChannel(&hadc1, &multimode) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Configure Regular Channel
+  */
+  sConfig.Channel = ADC_CHANNEL_15;
+  sConfig.Rank = ADC_REGULAR_RANK_1;
+  sConfig.SamplingTime = ADC_SAMPLETIME_640CYCLES_5;
+  sConfig.SingleDiff = ADC_SINGLE_ENDED;
+  sConfig.OffsetNumber = ADC_OFFSET_NONE;
+  sConfig.Offset = 0;
+  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN ADC1_Init 2 */
+
+  /* USER CODE END ADC1_Init 2 */
+
 }
 
 /**
