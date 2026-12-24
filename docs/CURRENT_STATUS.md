@@ -789,3 +789,14 @@
 
 - 코일 없이 파워서플라이 12 V를 Rx 분압기 입력에 인가하고 B1 탐색을 실행했다. 사용자 제공 화면에서 Rx `ALIGN_SESSION_TARGET_NOT_REACHED`, 복귀 12회, 목표 13,000 mV, PB0 환산 표시 12,202 mV와 `HAL_OK`를 확인했다.
 - 시험용 Tx에서 `tx_alignment_report_count=1`, `NRF24_ALIGNMENT_TARGET_NOT_REACHED`, `vbus_mv=12198`, `vbus_valid=true`를 확인했다. Rx 화면의 12,202 mV는 개별 ADC 표시값이고 Tx의 12,198 mV는 종료 후 3회 측정 평균이다. 고정 입력에서 목표 미도달 결과와 전압이 실제 nRF24 링크로 전달됐다. 다음은 목표 도달 보고의 실물 수신과 실제 코일 입력을 검증하는 것이다.
+
+### 2026-12-24 — 위상천이 Tx 프로젝트에 nRF24 보고 수신부 통합
+
+- 팀원의 `WPT_Phase_static_Test` 프로젝트에 벤치 시험을 통과한 `nrf24_link`와 `wpt_start_receiver`를 옮겼다. SPI2는 PB13(SCK)·PB14(MISO)·PB15(MOSI), CE는 PB11, CSN은 PB12로 설정했다. 수신은 메인 루프에서 확인하므로 nRF24 IRQ는 사용하지 않는다.
+- `tx_alignment_report_count`, `tx_alignment_report.outcome`, `tx_alignment_report.vbus_mv`, `tx_alignment_report.vbus_valid`로 종료 보고를 확인한다. 패킷 처리 결과는 수신부에 저장한다. 기존 HRTIM 설정과 버튼 인터럽트는 원본과 동일하며, 소프트스타트와 정지는 계속 파란 버튼으로 제어한다.
+- STM32CubeIDE Debug 빌드 결과 오류 0건, 경고 0건이었다. `Debug/WPT_Phase_static_Test.elf`에서 수신 상태·보고서·위상 변수와 버튼 콜백 심볼을 확인했다. 통합본의 실물 검증은 진행 전이다. 다음은 인버터 전력부를 끈 상태에서 12 V 벤치 입력으로 Rx B1 정렬을 실행해 Tx 수신 카운트가 증가하고 Tx `phi`가 15°를 유지하는지 확인하는 것이다.
+
+### 2026-12-24 — 통합 Tx에서 12 V 벤치 정렬 종료 보고 실물 수신
+
+- 코일 없이 Rx에 12 V 벤치 입력을 사용하는 시험에서, 사용자 제공 `WPT_Phase_static_Test` Live Expressions 화면에 `tx_start_listen_result=0`, `tx_alignment_report_count=1`, `vbus_mv=12173`, `vbus_valid=true`, `phi=15.0`이 표시됐다. 종료 결과 필드는 화면에서 일부가 잘려 전체 이름은 확인하지 못했다.
+- 통합 Tx에서 실제 nRF24 보고를 받았고, 수신 후에도 위상 변수는 정렬용 15°였다. 파란 버튼 소프트스타트, 실제 인버터 파형과 코일 전력 전달은 이번 시험의 검증 범위 밖이다.
