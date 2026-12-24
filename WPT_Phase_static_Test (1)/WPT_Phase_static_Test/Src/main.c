@@ -46,6 +46,7 @@
 
 #define PHI_INTERVAL_MS     10U
 #define BUTTON_DEBOUNCE_MS  200U
+#define CHARGE_MIN_RX_VBUS_MV 11500U
 
 /* USER CODE END PD */
 
@@ -61,6 +62,7 @@ COM_InitTypeDef BspCOMInit;
 /* USER CODE BEGIN PV */
 
 static Nrf24Link nrf_link;
+static volatile bool tx_charge_voltage_ok;
 
 float phi = PHI_START;
 
@@ -356,8 +358,17 @@ int main(void)
             stop_request = 0;
         }
 
-        /* Reports are visible in Live Expressions. B1 still controls the inverter. */
         WptStartReceiver_Poll(&nrf_link, &nrf_bus, NULL);
+        Nrf24AlignmentReport report;
+        if (WptStartReceiver_TakeAlignmentReport(&report))
+        {
+            tx_charge_voltage_ok = report.vbus_valid &&
+                                   report.vbus_mv >= CHARGE_MIN_RX_VBUS_MV;
+        }
+        else if (!nrf_link.ready)
+        {
+            tx_charge_voltage_ok = false;
+        }
 
         // 9. Maintain shutdown state
         // Restart is prohibited until MCU reset
@@ -374,13 +385,14 @@ int main(void)
             charge_request = 0;
 
             // Start soft-start only once
-            if ((softstart_active == 0) &&
+            if (tx_charge_voltage_ok &&
+                (softstart_active == 0) &&
                 (softstart_done == 0) &&
                 (stop_request == 0))
             {
                 softstart_active = 1;
-
                 last_update_tick = HAL_GetTick();
+                button_count = 1;
             }
         }
 
@@ -505,13 +517,14 @@ void BSP_PB_Callback(Button_TypeDef Button)
 
     last_button_tick = current_tick;
 
-    // First button press: start charging
+    // Request a start only while the last report meets the voltage threshold.
 
     if (button_count == 0)
     {
-        button_count = 1;
-
-        charge_request = 1;
+        if (tx_charge_voltage_ok)
+        {
+            charge_request = 1;
+        }
     }
 
     // Second button press: stop charging
