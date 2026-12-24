@@ -305,6 +305,40 @@ bool Nrf24_DecodeStart(const uint8_t payload[NRF24_PAYLOAD_SIZE], uint32_t *sess
 
 static const uint8_t sample_request_tag[4] = {'W', 'P', 'T', 'Q'};
 
+static const uint8_t alignment_report_tag[] = { 'W', 'P', 'T', 'R' };
+
+void Nrf24_EncodeAlignmentReport(uint8_t payload[NRF24_PAYLOAD_SIZE],
+                                const Nrf24AlignmentReport *report)
+{
+    memcpy(payload, alignment_report_tag, sizeof(alignment_report_tag));
+    PutLE(payload + 4U, report->sequence, 4U);
+    PutLE(payload + 8U, report->vbus_valid ? report->vbus_mv : 0U, 2U);
+    payload[10] = (uint8_t)report->outcome;
+    payload[11] = report->vbus_valid ? 1U : 0U;
+}
+
+bool Nrf24_DecodeAlignmentReport(const uint8_t payload[NRF24_PAYLOAD_SIZE],
+                                Nrf24AlignmentReport *report)
+{
+    if (memcmp(payload, alignment_report_tag, sizeof(alignment_report_tag)) != 0)
+        return false;
+
+    uint32_t sequence = GetLE(payload + 4U, 4U);
+    uint16_t vbus_mv = (uint16_t)GetLE(payload + 8U, 2U);
+    uint8_t outcome = payload[10];
+    uint8_t vbus_valid = payload[11];
+    if (sequence == 0U || outcome < NRF24_ALIGNMENT_TARGET_REACHED ||
+        outcome > NRF24_ALIGNMENT_TARGET_DISABLED || vbus_valid > 1U ||
+        (vbus_valid == 0U && vbus_mv != 0U))
+        return false;
+
+    *report = (Nrf24AlignmentReport){
+        .sequence = sequence, .vbus_mv = vbus_mv,
+        .outcome = (Nrf24AlignmentOutcome)outcome, .vbus_valid = vbus_valid != 0U,
+    };
+    return true;
+}
+
 void Nrf24_EncodeSampleRequest(uint8_t payload[NRF24_PAYLOAD_SIZE],
                                uint32_t session_id, uint32_t measurement_id)
 {

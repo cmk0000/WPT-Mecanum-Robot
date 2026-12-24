@@ -9,6 +9,9 @@ static volatile uint32_t tx_measurement_id;
 static volatile uint32_t tx_measurement_count;
 static Nrf24SessionSample tx_sample;
 static WptTxReadCurrent tx_read_current;
+static volatile Nrf24AlignmentReport tx_alignment_report;
+static volatile uint32_t tx_alignment_report_count;
+static bool tx_alignment_report_pending;
 
 typedef enum
 {
@@ -83,7 +86,14 @@ void WptStartReceiver_Poll(Nrf24Link *link, const Nrf24Bus *bus, WptTxReadCurren
   }
 
   uint32_t session, measurement;
-  if (Nrf24_DecodeStart(payload, &session))
+  Nrf24AlignmentReport report;
+  if (Nrf24_DecodeAlignmentReport(payload, &report))
+  {
+    tx_alignment_report = report;
+    ++tx_alignment_report_count;
+    tx_alignment_report_pending = true;
+  }
+  else if (Nrf24_DecodeStart(payload, &session))
   {
     tx_start_session_id = session;
     ++tx_start_count;
@@ -103,4 +113,13 @@ void WptStartReceiver_Poll(Nrf24Link *link, const Nrf24Bus *bus, WptTxReadCurren
   tx_start_listen_result = (uint8_t)result;
   if (result != NRF24_OK)
     link->ready = false;
+}
+
+bool WptStartReceiver_TakeAlignmentReport(Nrf24AlignmentReport *report)
+{
+  if (!tx_alignment_report_pending)
+    return false;
+  *report = tx_alignment_report;
+  tx_alignment_report_pending = false;
+  return true;
 }

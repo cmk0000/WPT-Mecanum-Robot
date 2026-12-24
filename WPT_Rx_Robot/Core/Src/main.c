@@ -289,6 +289,9 @@ static uint8_t align_vbus_rejected_directions;
 static uint8_t align_vbus_sample_count;
 static uint32_t align_vbus_sample_sum_mv;
 static uint16_t align_vbus_sample_min_mv;
+static bool align_vbus_report_pending;
+static uint32_t align_vbus_finished_ms;
+static Nrf24AlignmentOutcome align_vbus_outcome;
 static float align_vbus_origin_forward_mm;
 static float align_vbus_origin_left_mm;
 static volatile uint32_t align_baseline_tx_mw;
@@ -918,11 +921,45 @@ static void Align_ResetVbusSamples(void)
   align_vbus_sample_min_mv = UINT16_MAX;
 }
 
-static void Align_FinishVbusSearch(bool target_reached)
+static void Align_FinishVbusSearch(uint32_t now_ms, bool target_reached)
 {
   Drive_Stop();
   align_session_state = (target_reached || align_vbus_session_target_mv == 0U)
                           ? ALIGN_SESSION_DONE : ALIGN_SESSION_TARGET_NOT_REACHED;
+  if (!align_vbus_adc_active)
+    return;
+
+  align_vbus_outcome = NRF24_ALIGNMENT_TARGET_NOT_REACHED;
+  if (target_reached)
+    align_vbus_outcome = NRF24_ALIGNMENT_TARGET_REACHED;
+  else if (align_vbus_session_target_mv == 0U)
+    align_vbus_outcome = NRF24_ALIGNMENT_TARGET_DISABLED;
+
+  align_vbus_finished_ms = now_ms;
+  Align_ResetVbusSamples();
+  align_vbus_report_pending = true;
+}
+
+static void Align_UpdateVbusReport(uint32_t now_ms)
+{
+  if (!align_vbus_report_pending || now_ms - align_vbus_finished_ms < ALIGN_TEST_SETTLE_MS)
+    return;
+
+  /* Take new samples at the final pose after the motor has stopped. */
+  if (RxVbusAdc_Read() != HAL_OK)
+  {
+    align_vbus_report_pending = false;
+    Nrf24Rx_SendAlignmentReport(align_vbus_outcome, 0U, false);
+    return;
+  }
+
+  align_vbus_sample_sum_mv += rx_vbus_adc_mv;
+  if (++align_vbus_sample_count < ALIGN_VBUS_SEARCH_SAMPLE_COUNT)
+    return;
+
+  uint16_t final_mv = (uint16_t)(align_vbus_sample_sum_mv / ALIGN_VBUS_SEARCH_SAMPLE_COUNT);
+  align_vbus_report_pending = false;
+  Nrf24Rx_SendAlignmentReport(align_vbus_outcome, final_mv, true);
 }
 
 static void Align_BeginNextVbusProbe(uint32_t now_ms)
@@ -934,7 +971,7 @@ static void Align_BeginNextVbusProbe(uint32_t now_ms)
     {
       if (align_vbus_search_step_mm <= ALIGN_VBUS_SEARCH_MIN_STEP_MM)
       {
-        Align_FinishVbusSearch(false);
+        Align_FinishVbusSearch(now_ms, false);
         return;
       }
       align_vbus_search_step_mm *= 0.5f;
@@ -1085,7 +1122,7 @@ static void Align_UpdateVbus(uint32_t now_ms, uint8_t start_pressed)
     }
     if (target_reached)
     {
-      Align_FinishVbusSearch(true);
+      Align_FinishVbusSearch(now_ms, true);
     }
     else
     {
@@ -1109,7 +1146,7 @@ static void Align_UpdateVbus(uint32_t now_ms, uint8_t start_pressed)
     ++align_vbus_accepted_count;
     if (target_reached || align_vbus_accepted_count >= ALIGN_VBUS_SEARCH_MAX_ACCEPTED_MOVES)
     {
-      Align_FinishVbusSearch(target_reached);
+      Align_FinishVbusSearch(now_ms, target_reached);
     }
     else
     {
@@ -1151,6 +1188,7 @@ static void Align_UpdateSession(uint32_t now_ms, uint8_t start_pressed)
        align_session_state == ALIGN_SESSION_ABORTED ||
        align_session_state == ALIGN_SESSION_TARGET_NOT_REACHED))
   {
+    align_vbus_report_pending = false;
     Drive_Stop();
     align_test_state = ALIGN_TEST_IDLE;
     align_session_phase_started_ms = now_ms;
@@ -1618,6 +1656,7 @@ int main(void)
       uint8_t manual_request = drive_test_apply;
       if (manual_request != 0U)
       {
+        align_vbus_report_pending = false;
         align_sim_charge_requested = 0U;
         DriveTestMotion motion = drive_test_motion;
         float rpm = drive_test_rpm;
@@ -1646,6 +1685,7 @@ int main(void)
       if (manual_request == 0U)
       {
         Align_UpdateSession(now_ms, start_pressed);
+        Align_UpdateVbusReport(now_ms);
       }
 
       lf.target_rpm = lf_target_rpm_cmd;

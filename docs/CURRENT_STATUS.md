@@ -778,3 +778,14 @@
 ### 2026-12-14 — 반복 모의 정렬의 실물 이동과 도달 상태 확인
 - 사용자는 모드 7 시험에서 직진과 왼쪽 이동을 각각 한 번 관찰했다고 보고했다. Rx Live Expressions에서 `ALIGN_SIM_SEARCH`, `align_baseline_pct=79.9747772`, `align_sim_candidate_pct=79.9747772`, `ALIGN_TEST_ACCEPTED`, `ALIGN_SESSION_DONE`을 확인했다.
 - 화면으로 최종 위치 채택과 세션 종료를 확인했다. 탐색 회차, 마지막 간격, 모의 충전 요청값, 이동 거리 및 실제 충전 전력은 이번 화면에서 미확인이다.
+
+### 2026-12-24 — Rx 정렬 종료 결과와 정류기 전압 무선 전송
+
+- PB0 ADC 반복 정렬(모드 3)이 정상 종료되면 정지 명령 후 500 ms를 기다리고, 최종 위치의 정류기 출력을 세 번 새로 읽는다. 기존 nRF24 시작용 통신 채널로 `WPTR` 패킷을 보내며 보고 번호, 종료 결과, ADC 전압 평균(mV), 측정 유효 여부를 담는다. 목표 도달, 목표 미도달, 목표 미설정을 구분한다. 종료 후 ADC 읽기에 실패하면 유효 여부를 false로 보낸다.
+- `WPT_Tx` 시험 프로젝트는 수신값을 `tx_alignment_report`에 저장한다. 팀원 Tx 펌웨어에는 `nrf24_link.c/.h`와 `wpt_start_receiver.c/.h`를 옮긴다. 팀원 보드의 SPI·CE·시간 함수로 `Nrf24Bus`를 구성해 메인 루프에서 `WptStartReceiver_Poll()`을 호출하고, `WptStartReceiver_TakeAlignmentReport()`로 새 보고서를 읽는다. 기존 Tx 입력 전류 응답을 쓰지 않으면 `Poll()`의 전류 콜백에 `NULL`을 전달한다. 충전 허용·릴레이·배터리 ADC·위상 제어는 후속 작업이다.
+- ARM GCC로 Rx 38개와 시험 Tx 29개 오브젝트를 각각 빌드·링크했다. PC의 모의 무선 입력에서 12바이트 패킷 형식, 목표 도달·미도달·미설정 수신, 유효한 0 mV와 ADC 오류 구분, 잘못된 패킷 무시 및 기존 START 디코딩을 확인했다. 다음은 인버터와 충전 경로를 분리하고, 벤치 입력으로 Rx 탐색이 종료될 때 시험 Tx의 `tx_alignment_report_count`가 증가하고 `vbus_mv`에 최종 정류기 전압이 들어오는지 확인하는 것이다. 실물 무선 전송과 실제 코일 정렬은 검증 전이다.
+
+### 2026-12-24 — 12 V 벤치 입력으로 정렬 종료 보고 실물 수신 확인
+
+- 코일 없이 파워서플라이 12 V를 Rx 분압기 입력에 인가하고 B1 탐색을 실행했다. 사용자 제공 화면에서 Rx `ALIGN_SESSION_TARGET_NOT_REACHED`, 복귀 12회, 목표 13,000 mV, PB0 환산 표시 12,202 mV와 `HAL_OK`를 확인했다.
+- 시험용 Tx에서 `tx_alignment_report_count=1`, `NRF24_ALIGNMENT_TARGET_NOT_REACHED`, `vbus_mv=12198`, `vbus_valid=true`를 확인했다. Rx 화면의 12,202 mV는 개별 ADC 표시값이고 Tx의 12,198 mV는 종료 후 3회 측정 평균이다. 고정 입력에서 목표 미도달 결과와 전압이 실제 nRF24 링크로 전달됐다. 다음은 목표 도달 보고의 실물 수신과 실제 코일 입력을 검증하는 것이다.

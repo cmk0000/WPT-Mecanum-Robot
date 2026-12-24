@@ -15,6 +15,8 @@ static volatile Nrf24PowerSample nrf_rx_sample;
 static Nrf24Link nrf_link;
 static volatile uint32_t align_start_session_id;
 static volatile uint8_t align_start_result = 0xFFU;
+static volatile uint8_t nrf_align_report_tx_result = 0xFFU;
+static uint32_t align_report_sequence;
 
 static volatile uint8_t align_sample_result = 0xFFU;
 static volatile uint32_t align_sample_request_id;
@@ -102,7 +104,11 @@ void Nrf24RxTest_HandleRequest(void)
     Nrf24Result result = Nrf24_PollTx(&nrf_link);
     if (result == NRF24_PENDING)
       return;
-    if (align_start_result == NRF24_PENDING)
+    if (nrf_align_report_tx_result == NRF24_PENDING)
+    {
+      nrf_align_report_tx_result = (uint8_t)result;
+    }
+    else if (align_start_result == NRF24_PENDING)
     {
       align_start_result = (uint8_t)result;
       if (result == NRF24_OK)
@@ -201,6 +207,11 @@ void Nrf24RxTest_Poll(void)
 
 void Nrf24Rx_SendStart(void)
 {
+  if (nrf_align_report_tx_result == NRF24_PENDING)
+  {
+    align_start_result = NRF24_BAD_STATE;
+    return;
+  }
   align_sample_result = 0xFFU;
   align_sample_request_id = 0U;
   align_sample_received_id = 0U;
@@ -216,6 +227,32 @@ void Nrf24Rx_SendStart(void)
     result = Nrf24_StartTx(&nrf_link, payload);
   }
   align_start_result = (result == NRF24_OK) ? NRF24_PENDING : (uint8_t)result;
+}
+
+void Nrf24Rx_SendAlignmentReport(Nrf24AlignmentOutcome outcome, uint16_t vbus_mv, bool vbus_valid)
+{
+  if (nrf_align_report_tx_result == NRF24_PENDING)
+    return;
+  if (nrf_link.tx_pending || align_sample_result == NRF24_PENDING)
+  {
+    nrf_align_report_tx_result = NRF24_BAD_STATE;
+    return;
+  }
+  if (++align_report_sequence == 0U)
+    align_report_sequence = 1U;
+
+  Nrf24Result result = Nrf24_InitStartPipe(&nrf_link, &nrf_bus, NRF24_PTX);
+  if (result == NRF24_OK)
+  {
+    const Nrf24AlignmentReport report = {
+      .sequence = align_report_sequence, .vbus_mv = vbus_mv,
+      .outcome = outcome, .vbus_valid = vbus_valid,
+    };
+    uint8_t payload[NRF24_PAYLOAD_SIZE];
+    Nrf24_EncodeAlignmentReport(payload, &report);
+    result = Nrf24_StartTx(&nrf_link, payload);
+  }
+  nrf_align_report_tx_result = (result == NRF24_OK) ? NRF24_PENDING : (uint8_t)result;
 }
 
 bool Nrf24Rx_StartFailed(void)
