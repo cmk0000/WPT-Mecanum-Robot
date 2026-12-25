@@ -339,6 +339,33 @@ bool Nrf24_DecodeAlignmentReport(const uint8_t payload[NRF24_PAYLOAD_SIZE],
     return true;
 }
 
+static const uint8_t charge_tag[] = { 'W', 'P', 'T', 'C' };
+
+void Nrf24_EncodeCharge(const Nrf24ChargeMessage *message, uint8_t payload[NRF24_PAYLOAD_SIZE])
+{
+    memcpy(payload, charge_tag, sizeof(charge_tag));
+    PutLE(payload + 4U, message->sequence, 4U);
+    PutLE(payload + 8U, message->token, 2U);
+    payload[10] = (uint8_t)message->state;
+    payload[11] = 0U;
+}
+
+bool Nrf24_DecodeCharge(const uint8_t payload[NRF24_PAYLOAD_SIZE], Nrf24ChargeMessage *message)
+{
+    if (memcmp(payload, charge_tag, sizeof(charge_tag)) != 0 || payload[11] != 0U)
+        return false;
+
+    const uint32_t sequence = GetLE(payload + 4U, 4U);
+    const uint16_t token = (uint16_t)GetLE(payload + 8U, 2U);
+    const uint8_t state = payload[10];
+    if (sequence == 0U || state < NRF24_CHARGE_QUERY || state > NRF24_CHARGE_STOP ||
+        ((state == NRF24_CHARGE_RELAY_READY || state == NRF24_CHARGE_ALLOW) != (token != 0U)))
+        return false;
+
+    *message = (Nrf24ChargeMessage){ .sequence = sequence, .token = token, .state = (Nrf24ChargeState)state };
+    return true;
+}
+
 void Nrf24_EncodeSampleRequest(uint8_t payload[NRF24_PAYLOAD_SIZE],
                                uint32_t session_id, uint32_t measurement_id)
 {

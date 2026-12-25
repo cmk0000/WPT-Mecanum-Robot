@@ -17,6 +17,9 @@ static volatile uint32_t align_start_session_id;
 static volatile uint8_t align_start_result = 0xFFU;
 static volatile uint8_t nrf_align_report_tx_result = 0xFFU;
 static uint32_t align_report_sequence;
+static volatile uint8_t nrf_charge_tx_result = 0xFFU;
+static Nrf24ChargeMessage charge_reply;
+static bool charge_reply_pending;
 
 static volatile uint8_t align_sample_result = 0xFFU;
 static volatile uint32_t align_sample_request_id;
@@ -104,9 +107,32 @@ void Nrf24RxTest_HandleRequest(void)
     Nrf24Result result = Nrf24_PollTx(&nrf_link);
     if (result == NRF24_PENDING)
       return;
-    if (nrf_align_report_tx_result == NRF24_PENDING)
+    if (nrf_charge_tx_result == NRF24_PENDING)
+    {
+      if (result == NRF24_OK)
+      {
+        uint8_t payload[NRF24_PAYLOAD_SIZE];
+        result = Nrf24_ReadAckPayload(&nrf_link, payload);
+        Nrf24ChargeMessage reply;
+        if (result == NRF24_OK && Nrf24_DecodeCharge(payload, &reply) &&
+            reply.sequence == align_report_sequence &&
+            (reply.state == NRF24_CHARGE_ALLOW || reply.state == NRF24_CHARGE_STOP))
+        {
+          charge_reply = reply;
+          charge_reply_pending = true;
+        }
+      }
+      nrf_charge_tx_result = (uint8_t)result;
+    }
+    else if (nrf_align_report_tx_result == NRF24_PENDING)
     {
       nrf_align_report_tx_result = (uint8_t)result;
+      if (result == NRF24_OK)
+      {
+        /* A payload received with the report belongs to an earlier request. */
+        uint8_t discarded[NRF24_PAYLOAD_SIZE];
+        (void)Nrf24_ReadAckPayload(&nrf_link, discarded);
+      }
     }
     else if (align_start_result == NRF24_PENDING)
     {
@@ -213,6 +239,8 @@ void Nrf24Rx_SendStart(void)
     return;
   }
   align_sample_result = 0xFFU;
+  nrf_charge_tx_result = 0xFFU;
+  charge_reply_pending = false;
   align_sample_request_id = 0U;
   align_sample_received_id = 0U;
   nrf_rx_sample = (Nrf24PowerSample){0};
@@ -240,6 +268,8 @@ void Nrf24Rx_SendAlignmentReport(Nrf24AlignmentOutcome outcome, uint16_t vbus_mv
   }
   if (++align_report_sequence == 0U)
     align_report_sequence = 1U;
+  nrf_charge_tx_result = 0xFFU;
+  charge_reply_pending = false;
 
   Nrf24Result result = Nrf24_InitStartPipe(&nrf_link, &nrf_bus, NRF24_PTX);
   if (result == NRF24_OK)
@@ -253,6 +283,29 @@ void Nrf24Rx_SendAlignmentReport(Nrf24AlignmentOutcome outcome, uint16_t vbus_mv
     result = Nrf24_StartTx(&nrf_link, payload);
   }
   nrf_align_report_tx_result = (result == NRF24_OK) ? NRF24_PENDING : (uint8_t)result;
+}
+
+void Nrf24Rx_SendChargeRequest(Nrf24ChargeState state, uint16_t token)
+{
+  if (nrf_align_report_tx_result != NRF24_OK || nrf_link.tx_pending || !nrf_link.ready)
+    return;
+
+  const Nrf24ChargeMessage request = {
+    .sequence = align_report_sequence, .token = token, .state = state,
+  };
+  uint8_t payload[NRF24_PAYLOAD_SIZE];
+  Nrf24_EncodeCharge(&request, payload);
+  const Nrf24Result result = Nrf24_StartTx(&nrf_link, payload);
+  nrf_charge_tx_result = (result == NRF24_OK) ? NRF24_PENDING : (uint8_t)result;
+}
+
+bool Nrf24Rx_TakeChargeReply(Nrf24ChargeMessage *reply)
+{
+  if (!charge_reply_pending)
+    return false;
+  *reply = charge_reply;
+  charge_reply_pending = false;
+  return true;
 }
 
 bool Nrf24Rx_StartFailed(void)

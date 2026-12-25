@@ -11,5 +11,6 @@ void WptStartReceiver_Poll(Nrf24Link *link, const Nrf24Bus *bus, WptTxReadCurren
 
 /* Call from the polling loop to read the latest unconsumed report, if any. */
 bool WptStartReceiver_TakeAlignmentReport(Nrf24AlignmentReport *report);
+bool WptStartReceiver_TakeChargeRequest(Nrf24ChargeMessage *request);
 
 #endif

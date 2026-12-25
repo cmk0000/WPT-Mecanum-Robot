@@ -47,7 +47,7 @@
 #define ALIGN_PROBE_RPM 10.0f
 #define ALIGN_SEARCH_MIN_STEP_MM 12.5f
 #define ALIGN_SEARCH_MAX_ROUNDS 8U
-#define ALIGN_VBUS_SEARCH_INITIAL_STEP_MM 10.0f
+#define ALIGN_VBUS_SEARCH_INITIAL_STEP_MM 5.0f
 #define ALIGN_VBUS_SEARCH_MIN_STEP_MM 2.5f
 #define ALIGN_VBUS_SEARCH_MAX_ACCEPTED_MOVES 8U
 #define ALIGN_VBUS_SEARCH_SAMPLE_COUNT 3U
@@ -56,11 +56,16 @@
 #define ALIGN_VBUS_MOCK_CENTER_LEFT_MM 25.0f
 #define ALIGN_VBUS_MOCK_PENALTY_MV_PER_MM2 12.0f
 #define RX_VBUS_ADC_PREVIEW_PERIOD_MS 100U
-#define RX_VBUS_ADC_TIMEOUT_MS 1U
-#define RX_VBUS_ADC_VREF_MV 3300U
-#define RX_VBUS_ADC_MAX_COUNTS 4095U
+#define BATTERY_ADC_PREVIEW_PERIOD_MS 100U
+#define VOLTAGE_ADC_TIMEOUT_MS 1U
+#define VOLTAGE_ADC_VREF_MV 3300U
+#define VOLTAGE_ADC_MAX_COUNTS 4095U
 #define RX_VBUS_DIVIDER_TOTAL_KOHM 115U
 #define RX_VBUS_DIVIDER_LOWER_KOHM 15U
+#define BATTERY_DIVIDER_GAIN 6U /* (100 kOhm + 20 kOhm) / 20 kOhm */
+#define CHARGE_QUERY_PERIOD_MS 50U
+#define CHARGE_RELAY_SETTLE_MS 100U
+#define CHARGE_RX_TIMEOUT_MS 1500U
 #define ALIGN_SIM_TX_MV 12000U
 #define ALIGN_SIM_TX_MA 500U
 #define ALIGN_SIM_RX_MV 12000U
@@ -79,6 +84,7 @@
 
 COM_InitTypeDef BspCOMInit;
 ADC_HandleTypeDef hadc1;
+ADC_HandleTypeDef hadc2;
 
 I2C_HandleTypeDef hi2c1;
 
@@ -261,6 +267,23 @@ static volatile uint16_t rx_vbus_adc_raw;
 static volatile uint16_t rx_vbus_adc_mv;
 static volatile uint8_t rx_vbus_adc_hal_status = 0xFFU;
 static HAL_StatusTypeDef rx_vbus_adc_calibration_status;
+static volatile uint16_t battery_adc_raw;
+static volatile uint16_t battery_adc_mv;
+static volatile uint8_t battery_adc_hal_status = 0xFFU;
+static HAL_StatusTypeDef battery_adc_calibration_status;
+typedef enum
+{
+  RX_CHARGE_IDLE,
+  RX_CHARGE_WAITING,
+  RX_CHARGE_RELAY_SETTLING,
+  RX_CHARGE_RELAY_READY,
+} RxChargeState;
+
+static volatile RxChargeState rx_charge_state;
+static uint16_t rx_charge_token;
+static uint32_t rx_charge_last_allow_ms;
+static uint32_t rx_charge_last_query_ms;
+static uint32_t rx_charge_relay_started_ms;
 /* Set to 1 before B1 to use encoder-based mock voltage with the charger PCB disconnected. */
 static volatile uint8_t align_vbus_mock_enable;
 static volatile bool align_vbus_mock_active;
@@ -346,6 +369,7 @@ static void MX_TIM8_Init(void);
 static void MX_SPI2_Init(void);
 static void MX_I2C1_Init(void);
 static void MX_ADC1_Init(void);
+static void MX_ADC2_Init(void);
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
@@ -778,42 +802,64 @@ static bool Align_StartRxSample(volatile uint8_t *sample_status)
   return status == HAL_OK;
 }
 
-static HAL_StatusTypeDef RxVbusAdc_Read(void)
+static HAL_StatusTypeDef VoltageAdc_ReadRaw(ADC_HandleTypeDef *adc,
+                                          HAL_StatusTypeDef calibration_status,
+                                          uint32_t *raw)
 {
-  HAL_StatusTypeDef status = rx_vbus_adc_calibration_status;
-  uint32_t raw = 0U;
+  *raw = 0U;
+  if (calibration_status != HAL_OK)
+  {
+    return calibration_status;
+  }
 
+  HAL_StatusTypeDef status = HAL_ADC_Start(adc);
+  if (status != HAL_OK)
+  {
+    return status;
+  }
+
+  status = HAL_ADC_PollForConversion(adc, VOLTAGE_ADC_TIMEOUT_MS);
   if (status == HAL_OK)
   {
-    status = HAL_ADC_Start(&hadc1);
-    if (status == HAL_OK)
-    {
-      status = HAL_ADC_PollForConversion(&hadc1, RX_VBUS_ADC_TIMEOUT_MS);
-      if (status == HAL_OK)
-      {
-        raw = HAL_ADC_GetValue(&hadc1);
-      }
-      const HAL_StatusTypeDef stop_status = HAL_ADC_Stop(&hadc1);
-      if (status == HAL_OK)
-      {
-        status = stop_status;
-      }
-    }
+    *raw = HAL_ADC_GetValue(adc);
   }
+  const HAL_StatusTypeDef stop_status = HAL_ADC_Stop(adc);
 
-  if (status == HAL_OK && raw >= RX_VBUS_ADC_MAX_COUNTS)
+  if (status != HAL_OK)
   {
-    status = HAL_ERROR;
+    return status;
   }
+  if (stop_status != HAL_OK)
+  {
+    return stop_status;
+  }
+  return (*raw < VOLTAGE_ADC_MAX_COUNTS) ? HAL_OK : HAL_ERROR;
+}
 
-  const uint32_t scale_denominator = RX_VBUS_ADC_MAX_COUNTS * RX_VBUS_DIVIDER_LOWER_KOHM;
+static HAL_StatusTypeDef RxVbusAdc_Read(void)
+{
+  uint32_t raw;
+  const HAL_StatusTypeDef status = VoltageAdc_ReadRaw(&hadc1, rx_vbus_adc_calibration_status, &raw);
+  const uint32_t scale_denominator = VOLTAGE_ADC_MAX_COUNTS * RX_VBUS_DIVIDER_LOWER_KOHM;
   rx_vbus_adc_raw = (uint16_t)raw;
   rx_vbus_adc_mv = (status == HAL_OK)
-                     ? (uint16_t)((raw * RX_VBUS_ADC_VREF_MV * RX_VBUS_DIVIDER_TOTAL_KOHM +
+                     ? (uint16_t)((raw * VOLTAGE_ADC_VREF_MV * RX_VBUS_DIVIDER_TOTAL_KOHM +
                                    scale_denominator / 2U) / scale_denominator)
                      : 0U;
   rx_vbus_adc_hal_status = (uint8_t)status;
   return status;
+}
+
+static void BatteryAdc_UpdatePreview(void)
+{
+  uint32_t raw;
+  const HAL_StatusTypeDef status = VoltageAdc_ReadRaw(&hadc2, battery_adc_calibration_status, &raw);
+  battery_adc_raw = (uint16_t)raw;
+  battery_adc_mv = (status == HAL_OK)
+                     ? (uint16_t)((raw * VOLTAGE_ADC_VREF_MV * BATTERY_DIVIDER_GAIN +
+                                   VOLTAGE_ADC_MAX_COUNTS / 2U) / VOLTAGE_ADC_MAX_COUNTS)
+                     : 0U;
+  battery_adc_hal_status = (uint8_t)status;
 }
 
 static bool Align_StartVbusSample(volatile uint8_t *sample_status)
@@ -960,6 +1006,65 @@ static void Align_UpdateVbusReport(uint32_t now_ms)
   uint16_t final_mv = (uint16_t)(align_vbus_sample_sum_mv / ALIGN_VBUS_SEARCH_SAMPLE_COUNT);
   align_vbus_report_pending = false;
   Nrf24Rx_SendAlignmentReport(align_vbus_outcome, final_mv, true);
+  rx_charge_token = 0U;
+  rx_charge_last_allow_ms = now_ms;
+  rx_charge_last_query_ms = now_ms;
+  rx_charge_state = RX_CHARGE_WAITING;
+}
+
+static void Charge_UpdateRx(uint32_t now_ms)
+{
+  if (rx_charge_state == RX_CHARGE_IDLE)
+    return;
+
+  Nrf24ChargeMessage reply;
+  const bool have_reply = Nrf24Rx_TakeChargeReply(&reply);
+  if ((have_reply && reply.state == NRF24_CHARGE_STOP) ||
+      now_ms - rx_charge_last_allow_ms >= CHARGE_RX_TIMEOUT_MS)
+  {
+    HAL_GPIO_WritePin(CHARGE_RELAY_EN_GPIO_Port, CHARGE_RELAY_EN_Pin, GPIO_PIN_SET);
+    rx_charge_state = RX_CHARGE_IDLE;
+    return;
+  }
+
+  if (have_reply && reply.state == NRF24_CHARGE_ALLOW && Align_WheelsStopped())
+  {
+    const uint16_t difference = (uint16_t)(reply.token - rx_charge_token);
+    if (rx_charge_token == 0U || (difference != 0U && difference < 0x8000U))
+    {
+      rx_charge_token = reply.token;
+      rx_charge_last_allow_ms = now_ms;
+      if (rx_charge_state == RX_CHARGE_WAITING)
+      {
+        HAL_GPIO_WritePin(CHARGE_RELAY_EN_GPIO_Port, CHARGE_RELAY_EN_Pin, GPIO_PIN_RESET);
+        rx_charge_relay_started_ms = now_ms;
+        rx_charge_state = RX_CHARGE_RELAY_SETTLING;
+      }
+    }
+  }
+
+  if (now_ms - rx_charge_last_query_ms < CHARGE_QUERY_PERIOD_MS)
+    return;
+  rx_charge_last_query_ms = now_ms;
+
+  if (rx_charge_state == RX_CHARGE_WAITING ||
+      now_ms - rx_charge_relay_started_ms < CHARGE_RELAY_SETTLE_MS)
+  {
+    Nrf24Rx_SendChargeRequest(NRF24_CHARGE_QUERY, 0U);
+    return;
+  }
+
+  if (Align_WheelsStopped() &&
+      HAL_GPIO_ReadPin(CHARGE_RELAY_EN_GPIO_Port, CHARGE_RELAY_EN_Pin) == GPIO_PIN_RESET)
+  {
+    if (rx_charge_state == RX_CHARGE_RELAY_SETTLING &&
+        (RxVbusAdc_Read() != HAL_OK || rx_vbus_adc_raw == 0U))
+      return;
+
+    /* This confirms the GPIO level and settling time. There is no contact feedback. */
+    rx_charge_state = RX_CHARGE_RELAY_READY;
+    Nrf24Rx_SendChargeRequest(NRF24_CHARGE_RELAY_READY, rx_charge_token);
+  }
 }
 
 static void Align_BeginNextVbusProbe(uint32_t now_ms)
@@ -1540,8 +1645,10 @@ int main(void)
   MX_SPI2_Init();
   MX_I2C1_Init();
   MX_ADC1_Init();
+  MX_ADC2_Init();
   /* USER CODE BEGIN 2 */
   rx_vbus_adc_calibration_status = HAL_ADCEx_Calibration_Start(&hadc1, ADC_SINGLE_ENDED);
+  battery_adc_calibration_status = HAL_ADCEx_Calibration_Start(&hadc2, ADC_SINGLE_ENDED);
   Nrf24RxTest_Init(&hspi2);
 
   if (Wheel_Start(&lf) != HAL_OK)
@@ -1584,6 +1691,7 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   uint32_t last_control_ms = HAL_GetTick();
   uint32_t last_vbus_preview_ms = last_control_ms;
+  uint32_t last_battery_preview_ms = last_control_ms;
   /* A button held at startup must be released before it can start a session. */
   align_button_sample = HAL_GPIO_ReadPin(B1_GPIO_Port, B1_Pin);
   align_button_stable = align_button_sample;
@@ -1653,6 +1761,12 @@ int main(void)
       drive_forward_mm = (lf_rr_count + lr_rf_count) * (0.25f * DRIVE_MM_PER_COUNT);
       drive_left_mm = (lr_rf_count - lf_rr_count) * (0.25f * DRIVE_MM_PER_COUNT);
 
+      const bool charge_locks_drive = rx_charge_state != RX_CHARGE_IDLE;
+      if (charge_locks_drive)
+      {
+        Drive_Stop();
+        drive_test_apply = 0U;
+      }
       uint8_t manual_request = drive_test_apply;
       if (manual_request != 0U)
       {
@@ -1682,11 +1796,13 @@ int main(void)
         }
       }
 
-      if (manual_request == 0U)
+      if (!charge_locks_drive && manual_request == 0U)
       {
         Align_UpdateSession(now_ms, start_pressed);
         Align_UpdateVbusReport(now_ms);
       }
+
+      Charge_UpdateRx(now_ms);
 
       lf.target_rpm = lf_target_rpm_cmd;
       Wheel_ControlSpeed(&lf, lf_kp, lf_ki);
@@ -1709,6 +1825,13 @@ int main(void)
           (void)RxVbusAdc_Read();
         }
       }
+
+      if (now_ms - last_battery_preview_ms >= BATTERY_ADC_PREVIEW_PERIOD_MS)
+      {
+        last_battery_preview_ms = now_ms;
+        BatteryAdc_UpdatePreview();
+      }
+
     }
   }
   /* USER CODE END 3 */
@@ -1825,6 +1948,65 @@ static void MX_ADC1_Init(void)
   /* USER CODE BEGIN ADC1_Init 2 */
 
   /* USER CODE END ADC1_Init 2 */
+
+}
+
+/**
+  * @brief ADC2 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_ADC2_Init(void)
+{
+
+  /* USER CODE BEGIN ADC2_Init 0 */
+
+  /* USER CODE END ADC2_Init 0 */
+
+  ADC_ChannelConfTypeDef sConfig = {0};
+
+  /* USER CODE BEGIN ADC2_Init 1 */
+
+  /* USER CODE END ADC2_Init 1 */
+
+  /** Common config
+  */
+  hadc2.Instance = ADC2;
+  hadc2.Init.ClockPrescaler = ADC_CLOCK_SYNC_PCLK_DIV4;
+  hadc2.Init.Resolution = ADC_RESOLUTION_12B;
+  hadc2.Init.DataAlign = ADC_DATAALIGN_RIGHT;
+  hadc2.Init.GainCompensation = 0;
+  hadc2.Init.ScanConvMode = ADC_SCAN_DISABLE;
+  hadc2.Init.EOCSelection = ADC_EOC_SINGLE_CONV;
+  hadc2.Init.LowPowerAutoWait = DISABLE;
+  hadc2.Init.ContinuousConvMode = DISABLE;
+  hadc2.Init.NbrOfConversion = 1;
+  hadc2.Init.DiscontinuousConvMode = DISABLE;
+  hadc2.Init.ExternalTrigConv = ADC_SOFTWARE_START;
+  hadc2.Init.ExternalTrigConvEdge = ADC_EXTERNALTRIGCONVEDGE_NONE;
+  hadc2.Init.DMAContinuousRequests = DISABLE;
+  hadc2.Init.Overrun = ADC_OVR_DATA_PRESERVED;
+  hadc2.Init.OversamplingMode = DISABLE;
+  if (HAL_ADC_Init(&hadc2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Configure Regular Channel
+  */
+  sConfig.Channel = ADC_CHANNEL_17;
+  sConfig.Rank = ADC_REGULAR_RANK_1;
+  sConfig.SamplingTime = ADC_SAMPLETIME_640CYCLES_5;
+  sConfig.SingleDiff = ADC_SINGLE_ENDED;
+  sConfig.OffsetNumber = ADC_OFFSET_NONE;
+  sConfig.Offset = 0;
+  if (HAL_ADC_ConfigChannel(&hadc2, &sConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN ADC2_Init 2 */
+
+  /* USER CODE END ADC2_Init 2 */
 
 }
 
@@ -2325,7 +2507,7 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_WritePin(NRF_CSN_GPIO_Port, NRF_CSN_Pin, GPIO_PIN_SET);
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(BQ_CE_N_GPIO_Port, BQ_CE_N_Pin, GPIO_PIN_SET);
+  HAL_GPIO_WritePin(GPIOC, BQ_CE_N_Pin|CHARGE_RELAY_EN_Pin, GPIO_PIN_SET);
 
   /*Configure GPIO pin : B1_Pin */
   GPIO_InitStruct.Pin = B1_Pin;
@@ -2346,12 +2528,12 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
-  /*Configure GPIO pin : BQ_CE_N_Pin */
-  GPIO_InitStruct.Pin = BQ_CE_N_Pin;
+  /*Configure GPIO pins : BQ_CE_N_Pin CHARGE_RELAY_EN_Pin */
+  GPIO_InitStruct.Pin = BQ_CE_N_Pin|CHARGE_RELAY_EN_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_OD;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
-  HAL_GPIO_Init(BQ_CE_N_GPIO_Port, &GPIO_InitStruct);
+  HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
   /*Configure GPIO pin : BQ_STAT_Pin */
   GPIO_InitStruct.Pin = BQ_STAT_Pin;

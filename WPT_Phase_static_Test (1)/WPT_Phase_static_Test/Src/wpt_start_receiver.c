@@ -12,6 +12,8 @@ static WptTxReadCurrent tx_read_current;
 static volatile Nrf24AlignmentReport tx_alignment_report;
 static volatile uint32_t tx_alignment_report_count;
 static bool tx_alignment_report_pending;
+static Nrf24ChargeMessage tx_charge_request;
+static bool tx_charge_request_pending;
 
 typedef enum
 {
@@ -87,11 +89,19 @@ void WptStartReceiver_Poll(Nrf24Link *link, const Nrf24Bus *bus, WptTxReadCurren
 
   uint32_t session, measurement;
   Nrf24AlignmentReport report;
+  Nrf24ChargeMessage request;
   if (Nrf24_DecodeAlignmentReport(payload, &report))
   {
     tx_alignment_report = report;
     ++tx_alignment_report_count;
     tx_alignment_report_pending = true;
+    result = Nrf24_SetAckPayload(link, NULL);
+  }
+  else if (Nrf24_DecodeCharge(payload, &request) &&
+           (request.state == NRF24_CHARGE_QUERY || request.state == NRF24_CHARGE_RELAY_READY))
+  {
+    tx_charge_request = request;
+    tx_charge_request_pending = true;
   }
   else if (Nrf24_DecodeStart(payload, &session))
   {
@@ -121,5 +131,14 @@ bool WptStartReceiver_TakeAlignmentReport(Nrf24AlignmentReport *report)
     return false;
   *report = tx_alignment_report;
   tx_alignment_report_pending = false;
+  return true;
+}
+
+bool WptStartReceiver_TakeChargeRequest(Nrf24ChargeMessage *request)
+{
+  if (!tx_charge_request_pending)
+    return false;
+  *request = tx_charge_request;
+  tx_charge_request_pending = false;
   return true;
 }

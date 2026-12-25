@@ -110,6 +110,8 @@ void Error_Handler(void);
 #define BQ_CE_N_GPIO_Port GPIOC
 #define BQ_STAT_Pin GPIO_PIN_11
 #define BQ_STAT_GPIO_Port GPIOC
+#define CHARGE_RELAY_EN_Pin GPIO_PIN_12
+#define CHARGE_RELAY_EN_GPIO_Port GPIOC
 #define RR_ENCODER_B_Pin GPIO_PIN_3
 #define RR_ENCODER_B_GPIO_Port GPIOB
 #define LR_ENCODER_A_Pin GPIO_PIN_4

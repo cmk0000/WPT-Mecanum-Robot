@@ -41,12 +41,15 @@
 #define PWM_HALF_PERIOD     27200U
 
 #define PHI_START           15.0f
-#define PHI_TARGET          120.0f
+#define PHI_TARGET          140.0f
 #define PHI_STEP            0.1f
 
 #define PHI_INTERVAL_MS     10U
 #define BUTTON_DEBOUNCE_MS  200U
-#define CHARGE_MIN_RX_VBUS_MV 11500U
+#define CHARGE_MIN_RX_VBUS_MV 9000U
+#define CHARGE_REPORT_TIMEOUT_MS 1500U
+/* The Rx keeps the relay closed longer than this on loss of communication. */
+#define CHARGE_TX_TIMEOUT_MS 500U
 
 /* USER CODE END PD */
 
@@ -63,6 +66,11 @@ COM_InitTypeDef BspCOMInit;
 
 static Nrf24Link nrf_link;
 static volatile bool tx_charge_voltage_ok;
+static volatile bool tx_charge_relay_ready;
+static uint32_t tx_charge_sequence;
+static uint32_t tx_charge_report_ms;
+static uint32_t tx_charge_permit_ms;
+static uint16_t tx_charge_token;
 
 float phi = PHI_START;
 
@@ -72,7 +80,6 @@ uint32_t cmp2;
 uint32_t last_update_tick = 0;
 
 // Interrupt request flags
-volatile uint8_t charge_request = 0;
 volatile uint8_t stop_request = 0;
 
 // Button control
@@ -190,6 +197,105 @@ static void Set_Phase(float phase)
     );
 }
 
+static void Charge_StopTx(void)
+{
+    HAL_GPIO_WritePin(Inv_SD_GPIO_Port, Inv_SD_Pin, GPIO_PIN_RESET);
+    softstart_active = 0;
+    softstart_done = 1;
+    charge_stopped = 1;
+    button_count = 2;
+    stop_request = 0;
+    tx_charge_voltage_ok = false;
+    tx_charge_relay_ready = false;
+    tx_charge_token = 0U;
+
+    phi = PHI_START;
+    Set_Phase(phi);
+    BSP_LED_Off(LED_GREEN);
+    if (nrf_link.ready && Nrf24_SetAckPayload(&nrf_link, NULL) != NRF24_OK)
+    {
+        nrf_link.ready = false;
+    }
+}
+
+static void Charge_UpdateTx(uint32_t now_ms)
+{
+    if (stop_request ||
+        (tx_charge_token != 0U &&
+         (!nrf_link.ready || now_ms - tx_charge_permit_ms >= CHARGE_TX_TIMEOUT_MS)))
+    {
+        Charge_StopTx();
+    }
+
+    Nrf24AlignmentReport report;
+    if (WptStartReceiver_TakeAlignmentReport(&report))
+    {
+        if (tx_charge_token != 0U)
+        {
+            Charge_StopTx();
+        }
+        tx_charge_sequence = report.sequence;
+        tx_charge_report_ms = now_ms;
+        tx_charge_voltage_ok = !charge_stopped && nrf_link.ready &&
+                               report.vbus_valid && report.vbus_mv >= CHARGE_MIN_RX_VBUS_MV;
+    }
+    else if (!nrf_link.ready ||
+             (tx_charge_token == 0U && now_ms - tx_charge_report_ms >= CHARGE_REPORT_TIMEOUT_MS))
+    {
+        tx_charge_voltage_ok = false;
+    }
+
+    Nrf24ChargeMessage request;
+    if (!WptStartReceiver_TakeChargeRequest(&request))
+    {
+        return;
+    }
+
+    Nrf24ChargeMessage reply = { .sequence = request.sequence, .state = NRF24_CHARGE_STOP };
+    if (!stop_request && tx_charge_voltage_ok && request.sequence == tx_charge_sequence)
+    {
+        if (tx_charge_token == 0U && request.state == NRF24_CHARGE_QUERY)
+        {
+            tx_charge_token = 1U;
+            tx_charge_permit_ms = now_ms;
+            button_count = 1;
+        }
+        else if (tx_charge_token != 0U && request.state == NRF24_CHARGE_RELAY_READY &&
+                 request.token == tx_charge_token)
+        {
+            /* A new echo proves the Rx received this permit. Replays cannot refresh it. */
+            tx_charge_permit_ms = now_ms;
+            if (++tx_charge_token == 0U)
+            {
+                tx_charge_token = 1U;
+            }
+            if (!tx_charge_relay_ready)
+            {
+                tx_charge_relay_ready = true;
+                softstart_active = 1;
+                last_update_tick = now_ms;
+            }
+        }
+
+        if (tx_charge_token != 0U)
+        {
+            reply.token = tx_charge_token;
+            reply.state = NRF24_CHARGE_ALLOW;
+        }
+    }
+
+    uint8_t payload[NRF24_PAYLOAD_SIZE];
+    Nrf24_EncodeCharge(&reply, payload);
+    if (Nrf24_SetAckPayload(&nrf_link, payload) != NRF24_OK)
+    {
+        nrf_link.ready = false;
+        if (tx_charge_token != 0U)
+        {
+            Charge_StopTx();
+        }
+    }
+}
+
 /* USER CODE END 0 */
 
 /**
@@ -300,7 +406,6 @@ int main(void)
     // 6. Initialize control variables
     BSP_LED_Off(LED_GREEN);
 
-    charge_request = 0;
     stop_request = 0;
 
     button_count = 0;
@@ -319,8 +424,7 @@ int main(void)
     // Enable button processing after initialization
     button_ready = 1;
 
-    // Alignment mode: maintain 15 degrees
-    // Wait for first button interrupt
+    // Hold the alignment phase until the Rx confirms the relay output is ready.
 
     while (1)
     {
@@ -328,47 +432,8 @@ int main(void)
 
         /* USER CODE BEGIN 3 */
 
-        // 8. Check charging termination request
-        // Stop request has priority over start request
-
-        if (stop_request == 1)
-        {
-            // Disable inverter
-            HAL_GPIO_WritePin(
-                Inv_SD_GPIO_Port,
-                Inv_SD_Pin,
-                GPIO_PIN_RESET
-            );
-
-            // Cancel charging and soft-start
-            charge_request = 0;
-
-            softstart_active = 0;
-            softstart_done = 1;
-            charge_stopped = 1;
-
-            // Restore initial phase angle
-            phi = PHI_START;
-
-            Set_Phase(phi);
-
-            // Turn off charging status LED
-            BSP_LED_Off(LED_GREEN);
-
-            stop_request = 0;
-        }
-
         WptStartReceiver_Poll(&nrf_link, &nrf_bus, NULL);
-        Nrf24AlignmentReport report;
-        if (WptStartReceiver_TakeAlignmentReport(&report))
-        {
-            tx_charge_voltage_ok = report.vbus_valid &&
-                                   report.vbus_mv >= CHARGE_MIN_RX_VBUS_MV;
-        }
-        else if (!nrf_link.ready)
-        {
-            tx_charge_voltage_ok = false;
-        }
+        Charge_UpdateTx(HAL_GetTick());
 
         // 9. Maintain shutdown state
         // Restart is prohibited until MCU reset
@@ -376,24 +441,6 @@ int main(void)
         if (charge_stopped == 1)
         {
             continue;
-        }
-
-        // 10. Check charging start request
-
-        if (charge_request == 1)
-        {
-            charge_request = 0;
-
-            // Start soft-start only once
-            if (tx_charge_voltage_ok &&
-                (softstart_active == 0) &&
-                (softstart_done == 0) &&
-                (stop_request == 0))
-            {
-                softstart_active = 1;
-                last_update_tick = HAL_GetTick();
-                button_count = 1;
-            }
         }
 
         // 11. Execute soft-start
@@ -431,7 +478,7 @@ int main(void)
         }
 
         // Maintain final phase angle after soft-start
-        // Wait for second button interrupt
+        // Continue polling the charge link and the stop button.
     }
 
     /* USER CODE END 3 */
@@ -499,8 +546,7 @@ void SystemClock_Config(void)
 
 void BSP_PB_Callback(Button_TypeDef Button)
 {
-    if ((Button != BUTTON_USER) ||
-        (button_ready == 0))
+    if (Button != BUTTON_USER || button_ready == 0 || button_count != 1)
     {
         return;
     }
@@ -508,43 +554,16 @@ void BSP_PB_Callback(Button_TypeDef Button)
     uint32_t current_tick = HAL_GetTick();
 
     // Button debounce
-    if ((button_count != 0) &&
-        ((current_tick - last_button_tick)
-         < BUTTON_DEBOUNCE_MS))
+    if (current_tick - last_button_tick < BUTTON_DEBOUNCE_MS)
     {
         return;
     }
 
     last_button_tick = current_tick;
 
-    // Request a start only while the last report meets the voltage threshold.
-
-    if (button_count == 0)
-    {
-        if (tx_charge_voltage_ok)
-        {
-            charge_request = 1;
-        }
-    }
-
-    // Second button press: stop charging
-
-    else if (button_count == 1)
-    {
-        button_count = 2;
-
-        // Immediately disable IR2104 gate drivers
-        HAL_GPIO_WritePin(
-            Inv_SD_GPIO_Port,
-            Inv_SD_Pin,
-            GPIO_PIN_RESET
-        );
-
-        // Request charging termination
-        stop_request = 1;
-    }
-
-    // Third and subsequent presses are ignored
+    button_count = 2;
+    HAL_GPIO_WritePin(Inv_SD_GPIO_Port, Inv_SD_Pin, GPIO_PIN_RESET);
+    stop_request = 1;
 }
 
 /* USER CODE END 4 */

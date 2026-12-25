@@ -71,6 +71,21 @@ typedef struct
     bool vbus_valid;
 } Nrf24AlignmentReport;
 
+typedef enum
+{
+    NRF24_CHARGE_QUERY = 1,
+    NRF24_CHARGE_RELAY_READY,
+    NRF24_CHARGE_ALLOW,
+    NRF24_CHARGE_STOP
+} Nrf24ChargeState;
+
+typedef struct
+{
+    uint32_t sequence;
+    uint16_t token;
+    Nrf24ChargeState state;
+} Nrf24ChargeMessage;
+
 /* Run after power-on, before init. CE is held low and the channel is restored. */
 Nrf24Result Nrf24_Probe(const Nrf24Bus *bus);
 Nrf24Result Nrf24_Init(Nrf24Link *link, const Nrf24Bus *bus, Nrf24Role role);
@@ -92,6 +107,8 @@ void Nrf24_EncodeAlignmentReport(uint8_t payload[NRF24_PAYLOAD_SIZE],
                                 const Nrf24AlignmentReport *report);
 bool Nrf24_DecodeAlignmentReport(const uint8_t payload[NRF24_PAYLOAD_SIZE],
                                 Nrf24AlignmentReport *report);
+void Nrf24_EncodeCharge(const Nrf24ChargeMessage *message, uint8_t payload[NRF24_PAYLOAD_SIZE]);
+bool Nrf24_DecodeCharge(const uint8_t payload[NRF24_PAYLOAD_SIZE], Nrf24ChargeMessage *message);
 Nrf24Result Nrf24_StartTx(Nrf24Link *link, const uint8_t payload[NRF24_PAYLOAD_SIZE]);
 Nrf24Result Nrf24_PollTx(Nrf24Link *link);
 Nrf24Result Nrf24_TryReceive(Nrf24Link *link, uint8_t payload[NRF24_PAYLOAD_SIZE]);
